@@ -78,10 +78,12 @@ Re-run with other settings, e.g.:
 Then try your own table: ionomos analyze path/to/report.pg_matrix.tsv --open
 """
 
+SIMULATED_NOTE = "Simulated DIA experiment made by ionomos demo; every number is invented."
+
 EXPERIMENT_YAML = f"""\
 # Written by `ionomos demo`. Edit freely, then: ionomos analyze <this folder>
 # (keys: docs/NAMING_CONVENTION.md, "analysis:")
-notes: Simulated DIA experiment made by ionomos demo; every number is invented.
+notes: {SIMULATED_NOTE}
 analysis:
   control: DMSO
   enrichment_libraries: []         # no downloads: only the demo gene sets below

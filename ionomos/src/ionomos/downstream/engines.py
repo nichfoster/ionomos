@@ -320,6 +320,10 @@ def load_diann_long(path: Path, rollup: str = "auto") -> QuantMatrix:
             name = r[ix["Protein.Names"]] if "Protein.Names" in ix else ""
             feats[pg] = Feature(id=pg, label=(genes or name or pg).split(";")[0],
                                 description=r[ix["First.Protein.Description"]] if "First.Protein.Description" in ix else "")
+        if "Protein.Ids" in ix and (ids := r[ix["Protein.Ids"]]):
+            # A later precursor may reveal a group that the first row did not.
+            previous = feats[pg].protein_id
+            feats[pg].protein_id = ids if previous in (None, ids) else ""
         if method == "engine":
             v = num(r[ix[qcol]])
             if v is not None and v > 0:

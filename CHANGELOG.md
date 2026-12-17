@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The protein panel links a single UniProt accession to CysARC. An optional checkbox opens
+  the protein directly from volcano or MA points and results rows (D136).
+
 ### Changed
 
 - **The example data in code names nobody either** (D134 addendum): the testbed's users are `ABC`,

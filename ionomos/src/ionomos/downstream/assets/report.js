@@ -653,7 +653,7 @@
     }
     // interaction: hover nearest, click focus, drag zoom or select, dblclick reset
     const hit = svg("rect", { x: L, y: T, width: W - L - R, height: H - T - B, fill: "transparent", style: "cursor:crosshair" }, root);
-    const band = svg("rect", { fill: css("--accent"), "fill-opacity": 0.08, stroke: css("--accent"), "stroke-dasharray": "3 3", visibility: "hidden" }, root);
+    const band = svg("rect", { "pointer-events": "none", fill: css("--accent"), "fill-opacity": 0.08, stroke: css("--accent"), "stroke-dasharray": "3 3", visibility: "hidden" }, root);
     const toLocal = (e) => { const r = root.getBoundingClientRect(); return [(e.clientX - r.left) * (W / r.width), (e.clientY - r.top) * (H / r.height)]; };
     const nearest = (mx, my) => {
       let best = null, bd = 64;
@@ -693,10 +693,17 @@
         renderVolcano();
         return;
       }
+      const tap = drag && Math.abs(mx - drag[0]) <= 4 && Math.abs(my - drag[1]) <= 4;
       drag = null;
       band.setAttribute("visibility", "hidden");
       const i = nearest(mx, my);
-      if (i != null) { if (e.shiftKey) togglePin(i); setFocus(i); }
+      if (i != null) {
+        // Keep the existing nearest-point preview, but never send a tied click to an arbitrary protein.
+        const [x, y] = at.get(i);
+        const distance = Math.hypot(mx - x, my - y);
+        const tied = screen.some(([j, a, b]) => j !== i && Math.hypot(mx - a, my - b) - distance < 0.5);
+        selectResult(i, e, tap, tied);
+      }
     });
     hit.addEventListener("dblclick", () => { ST.zoom = null; renderVolcano(); });
     if (!EX) VOLC = { root: root, at: at, box: [L, W - R, T, H - B] };  // where each point is, for a table row that has the keyboard
@@ -921,6 +928,43 @@
   // --------------------------------------------------------------- detail
   function isImputed(i, j) { return D.imp && D.imp[i] && D.imp[i][j] === "1"; }
   function setFocus(i) { ST.focus = i; renderVolcano(); renderDetail(); renderTable(false); writeHash(); }
+  // A web lookup is opt-in for this page only. Restoring the hash, search, redraws and exports stay local.
+  function selectResult(i, e, tap = true, tied = false) {
+    if (e.shiftKey) togglePin(i);
+    setFocus(i);
+    if (tied && D.f.cysarc) {
+      $("#cysarc-status").textContent = "Overlapping points. Choose a results row to look up its protein in CysARC.";
+      return;
+    }
+    if (!tap || e.button !== 0 || e.detail > 1 || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
+    const link = $("#cysarc-link");
+    if (!link || !$("#cysarc-open").checked) return;
+    if (navigator.onLine === false) {
+      link.after(" Offline. Retry this link when connected.");
+      return;
+    }
+    // The native link remains usable even if a popup is blocked or the destination cannot load.
+    try { window.open(link.href, "_blank", "noopener,noreferrer"); }
+    catch (_) { link.after(" Could not open a tab. Use this link instead."); return; }
+    link.after(" If the tab was blocked, use this link.");
+  }
+  function renderProteinLink(i) {
+    const host = $("#cysarc-status");
+    host.replaceChildren();
+    if (i == null || !D.f.cysarc) return;
+    const acc = D.f.cysarc[i];
+    if (!acc) {
+      host.textContent = "CysARC unavailable: no single UniProt accession for this feature.";
+      return;
+    }
+    const link = document.createElement("a");
+    link.id = "cysarc-link";
+    link.href = "https://cysteine-atlas.pages.dev/#/protein/" + encodeURIComponent(acc);
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "Look up " + acc + " in CysARC (new tab)";
+    host.append(link);
+  }
   function togglePin(i) {
     const k = ST.pinned.indexOf(i);
     if (k >= 0) ST.pinned.splice(k, 1); else ST.pinned.push(i);
@@ -969,6 +1013,7 @@
     const host = $("#detail");
     if (!host) return;
     const i = ST.focus;
+    renderProteinLink(i);
     if (i == null) { host.innerHTML = '<div class="empty">Click a point or a table row to see that ' + esc(D.levelWord) + " here.<br>Shift-click to pin several.</div>"; return; }
     const c = C();
     let h = "<h4>" + esc(nameOf(i)) + '</h4><div class="id">' + esc(D.f.id[i]) + '</div><div class="desc">' + esc(D.f.desc[i] || "") + "</div>";
@@ -1046,6 +1091,7 @@
   function renderProfile() {
     const host = $("#detail");
     if (!ST.pinned.length) return;
+    renderProteinLink(null);
     host.innerHTML = "<h4>Pinned (" + ST.pinned.length + ")</h4><div class='legend'>" + ST.pinned.slice(0, 8).map((i, k) => "<span><span class='sw' style='background:" +
       css("--c" + (k % 8)) + "'></span>" + esc(nameOf(i)) + "</span>").join("") + "</div><div id='strip' class='chart'></div>";
     renderStrip($("#strip"), ST.pinned.slice(0, 8));
@@ -1095,7 +1141,7 @@
       " <button id='pprev'>‹</button><button id='pnext'>›</button></div>";
     host.innerHTML = h;
     $$("th", host).forEach((th) => (th.onclick = () => { if (ST.sortKey === th.dataset.k) ST.sortDir *= -1; else { ST.sortKey = th.dataset.k; ST.sortDir = 1; } renderTable(true); }));
-    $$("tbody tr[data-i]", host).forEach((tr) => (tr.onclick = (e) => { const i = +tr.dataset.i; if (e.shiftKey) togglePin(i); setFocus(i); }));
+    $$("tbody tr[data-i]", host).forEach((tr) => (tr.onclick = (e) => selectResult(+tr.dataset.i, e)));
     rowKeys(host, (tr) => markVolcano(+tr.dataset.i));
     $("#pprev").onclick = () => { ST.page = Math.max(0, ST.page - 1); renderTable(false); };
     $("#pnext").onclick = () => { ST.page = Math.min(pages - 1, ST.page + 1); renderTable(false); };
@@ -3941,6 +3987,8 @@
       if (d) d.innerHTML = "<div class='empty'>No comparisons were made" + (D.notes.length ? " — see the notes above." : ".") + "</div>";
     } else {
       readHash();
+      $("#cysarc-open").checked = false;
+      $("#cysarc-option").hidden = !list(D.f.cysarc).some(Boolean);
       $("#comp").innerHTML = D.comps.map((c, k) => "<option value='" + k + "'>" + esc(c.name) + "</option>").join("");
       $("#comp").onchange = (e) => { ST.ci = +e.target.value; renderDiff(); };
       const num = (id, key) => ($("#" + id).oninput = (e) => { const v = parseFloat(e.target.value); if (!isNaN(v) && v >= 0) { ST[key] = v; renderDiff(); } });

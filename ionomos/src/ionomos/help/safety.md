@@ -59,8 +59,10 @@ writes into a new, empty folder.
 
 Enrichment downloads public gene-set libraries once; after that the tests run
 on the computer, and your gene lists are never sent anywhere. The report is
-one file with no links that load anything from the internet (the UniProt,
-STRING and GeneCards links open only when you click them). **Report a
+one file that works offline. UniProt, STRING and GeneCards open only when
+you follow their links. A [CysARC lookup](#report.detail) opens the web
+with one protein accession when you follow the link or enable direct lookup
+and select a point or results row. **Report a
 problem…** saves a zip on your Desktop and sends nothing: see
 [The zip for troubleshooting](#safety.bundle).
 
