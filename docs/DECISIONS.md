@@ -5502,7 +5502,8 @@ and `harvest_fragpipe.ps1`'s side of rules 1 and 2 (the atlas side's).
 **2026-12-20.** The maintainer asked for a way to get files off the instrument PC from home: drop instructions into a
 folder of their own synced Dropbox, and have the watcher carry them out. Rules:
 1. **A request is data.** It can say `copy` (a file, a folder, a pattern), `list` (a folder, newest first, `depth`
-   1 to 3), `to` (a folder under `ionomos-copies`) and nothing else; a line that looks like any other instruction
+   1 to 3), `find` (names across the sources, bounded at 500 matches, 2 million names, two minutes), `to` (a folder
+   under `ionomos-copies`), `only` / `skip` / `since` (name patterns and a time narrowing a copy) and nothing else; a line that looks like any other instruction
    (`delete:`, `run:`) refuses the whole request. There is no way to run a program, move, rename or delete anything
    through it. A remote command channel would have made the synced folder a way into the PC for anyone who can
    write to it; a copy channel limited to named folders only makes it a way out for data those folders already hold.
@@ -5520,6 +5521,12 @@ folder of their own synced Dropbox, and have the watcher carry them out. Rules:
    written ten seconds ago or more (a sync app puts a file in place whole) or unchanged that long.
 6. **Seen from away.** `STATUS.txt` (every 10 minutes) says the PC is listening; the result is rewritten every
    minute while a request runs. `poll_seconds` stays at most 60, under the heartbeat's 90 s.
+7. **Not a file still being written.** A file changed in the last two minutes (`SETTLE_S`) is named under "not yet"
+   and not copied: an acquisition in progress would otherwise land as a truncated `.raw` with a valid checksum of
+   the wrong bytes. `_copy_verified` still refuses a file that changes during the copy.
+8. **Stopped from away, checked at home.** Deleting the request from `working\` (the only control a person at home
+   has over the PC) cancels it after the file being copied. `SHA256SUMS_<request>.txt` beside the copies, in
+   `shasum -c` form, lets the person check what the sync app delivered against what was read on the PC.
 
 **Verified**: `tests/test_fetch.py` (settings and the config block through a Save; both request forms, quotes and
 a BOM; unknown instructions, `to:` escaping the copies folder; a folder and a pattern copied byte- and
@@ -5527,7 +5534,8 @@ time-identical with the sources unchanged; the same file kept, a different one l
 sources and `..` refused with nothing copied; the synced folder and links left out; `max_gb`, `min_free_gb`, two
 files on one name; listings; a request just written waits; one left in `working\` with a stale `.partial` finished;
 a stop leaves it in `working\`; off does nothing; the three commands and their exit codes; the sweep's
-exclusions). **Not verified**: on Windows and the lab PC, with a real Dropbox client syncing (its placeholders,
+exclusions; `find`, `only`, `skip` and `since` with their refusals and limits; a file still being written held back
+and copied when dropped again; a request deleted from `working\` cancelled; the checksum list read back). **Not verified**: on Windows and the lab PC, with a real Dropbox client syncing (its placeholders,
 conflicted copies, and a request arriving while the folder is still syncing); the app has no Fetch panel yet
 (`config.yaml` and `ionomos fetch check`).
 

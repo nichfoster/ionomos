@@ -18,11 +18,19 @@ content is kept as it is, one with a different content is named in the result an
       - D:\\Sam\\QC\\*.raw                  a pattern: every match
     to: december-runs                     optional: the folder under ionomos-copies (default: the request's name)
     list: D:\\Sam                         what is in a folder (newest first), written into the result
+    find: isoDTB                         files and folders by name, anywhere in the sources, newest first
+    only: *.raw                          of a folder or pattern, only files with these names
+    skip: [*.mzBIN, *.pepXML]            ... and not these (a folder name here is not gone into)
+    since: 7 days                        ... and only files changed since then (or a date: 2026-12-01)
 
 One line per path also works (`copy D:\\Sam\\x`, or the path alone), so a request can be typed on a phone.
+A file changed in the last SETTLE_S seconds (an instrument still acquiring it) is not copied but named in the
+result as not yet; a request deleted from working\\ while it is copied stops (CANCELLED); each request leaves a
+SHA256SUMS_<request>.txt beside its copies (`shasum -a 256 -c` on a Mac, from inside that folder).
 """
 from __future__ import annotations
 
+import fnmatch
 import glob
 import logging
 import ntpath
@@ -32,7 +40,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from ionomos import __version__, names
@@ -48,11 +56,17 @@ PROGRESS_EVERY_S = 60.0     # the result of a request being copied is rewritten 
 MAX_FILES = 100_000         # files in one request
 MAX_LIST_LINES = 5_000      # lines of one listing
 MAX_DEPTH = 3               # deepest `depth:` a listing takes
-KEYWORDS = ("copy", "list", "to", "depth")
+SETTLE_S = 120.0            # a file changed this recently may still be being written: not copied yet
+FIND_MAX_RESULTS = 500      # matches one `find` reports
+FIND_MAX_ENTRIES = 2_000_000  # names one request's `find` looks at
+FIND_MAX_S = 120.0          # seconds one request's `find` may take
+KEYWORDS = ("copy", "list", "to", "depth", "find", "only", "skip", "since")
+SINGLE = ("to", "depth", "since")  # keywords that take one value
 _BAD_NAME = re.compile(r'[<>:"|?*\\/\x00-\x1f]')
 
 # what the result's first line says
 DONE, DONE_WITH_PROBLEMS, NOT_DONE, IN_PROGRESS = "DONE", "DONE WITH PROBLEMS", "NOT DONE", "IN PROGRESS"
+CANCELLED = "CANCELLED"
 
 
 class FetchError(ValueError):
@@ -147,17 +161,68 @@ def copies_dir(folder: Path) -> Path:
 @dataclass
 class Request:
     copy: list[str] = field(default_factory=list)
-    list: list[str] = field(default_factory=list)
+    find: list[str] = field(default_factory=list)
+    only: list[str] = field(default_factory=list)
+    skip: list[str] = field(default_factory=list)
+    list: list[str] = field(default_factory=list)  # last of the lists: below it `list` is this field
     list_roots: bool = False    # `list` with no folder: the source folders themselves
     to: str = ""
     depth: int = 1
+    since: float | None = None  # a POSIX time: only files changed at or after it
+    since_text: str = ""
+
+    def wants(self, name: str, mtime: float) -> bool:
+        """Whether a file found in a folder or by a pattern passes only / skip / since."""
+        low = name.lower()
+        if self.only and not any(fnmatch.fnmatchcase(low, p.lower()) for p in self.only):
+            return False
+        if any(fnmatch.fnmatchcase(low, p.lower()) for p in self.skip):
+            return False
+        return self.since is None or mtime >= self.since
+
+    def skips_dir(self, name: str) -> bool:
+        low = name.lower()
+        return any(fnmatch.fnmatchcase(low, p.lower()) for p in self.skip)
+
+    @property
+    def filtered(self) -> bool:
+        return bool(self.only or self.skip or self.since is not None)
+
+
+_QUOTES = {"'": "'", '"': '"', "\u201c": "\u201d", "\u2018": "\u2019", "\u201d": "\u201d", "\u2019": "\u2019"}
 
 
 def _unquote(v: str) -> str:
+    """Quotes around a value go, also a phone's curly ones."""
     v = v.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+    if len(v) >= 2 and v[0] in _QUOTES and v[-1] == _QUOTES[v[0]]:
         v = v[1:-1].strip()
     return v
+
+
+_SINCE_REL = re.compile(r"^(\d+)\s*(h|hrs?|hours?|d|days?|w|wks?|weeks?)(\s+ago)?$", re.I)
+
+
+def parse_since(v: str, now: datetime | None = None) -> float:
+    """`since:` -> a POSIX time. `today`, `yesterday`, `N hours|days|weeks` (back from now, on the PC's clock),
+    or a date `2026-12-01` / `2026-12-01 14:30` (the PC's time). RequestError otherwise."""
+    now = now or datetime.now()
+    t = " ".join(v.strip().lower().split())
+    midnight = datetime(now.year, now.month, now.day)
+    if t == "today":
+        return midnight.timestamp()
+    if t == "yesterday":
+        return (midnight - timedelta(days=1)).timestamp()
+    m = _SINCE_REL.match(t)
+    if m:
+        unit = {"h": 3600, "d": 86400, "w": 7 * 86400}[m.group(2)[0]]
+        return now.timestamp() - int(m.group(1)) * unit
+    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M", "%Y%m%d"):
+        try:
+            return datetime.strptime(v.strip(), fmt).timestamp()
+        except ValueError:
+            pass
+    raise RequestError(f"since: {v!r} isn't a time; write a date (2026-12-01), today, yesterday, or e.g. 3 days")
 
 
 def _values(rest: str) -> list[str]:
@@ -186,7 +251,7 @@ def parse(text: str) -> Request:
             continue
         if line.startswith("- ") or line == "-":
             vals = _values(line[1:])
-            if current in ("to", "depth"):
+            if current in SINGLE:
                 raise RequestError(f"line {n}: {current} takes one value, not a list")
             getattr(req, current).extend(vals)
             continue
@@ -206,19 +271,35 @@ def parse(text: str) -> Request:
                     raise RequestError(f"line {n}: depth must be a whole number from 1 to {MAX_DEPTH}") from None
                 if not 1 <= req.depth <= MAX_DEPTH:
                     raise RequestError(f"line {n}: depth must be a whole number from 1 to {MAX_DEPTH}")
+            elif word == "since":
+                if len(vals) != 1:
+                    raise RequestError(f"line {n}: since takes one time, e.g. since: 2026-12-01 or since: 3 days")
+                try:
+                    req.since = parse_since(vals[0])
+                except RequestError as exc:
+                    raise RequestError(f"line {n}: {exc}") from None
+                req.since_text = vals[0]
             else:
                 getattr(req, word).extend(vals)
                 if word == "list" and not vals:
                     req.list_roots = True
             continue
         if m and m.group(2) == ":" and not re.match(r"^[A-Za-z]:[\\/]", line):
-            raise RequestError(f"line {n}: {word!r} is not something a request can ask; only copy, list, to and "
-                               "depth are understood (nothing is ever deleted, moved or run)")
-        getattr(req, "copy" if current not in ("copy", "list") else current).append(_unquote(line))
+            raise RequestError(f"line {n}: {word!r} is not something a request can ask; only "
+                               f"{', '.join(KEYWORDS)} are understood (nothing is ever deleted, moved or run)")
+        getattr(req, current if current in ("copy", "list", "find", "only", "skip") else "copy").append(_unquote(line))
     if req.list:
         req.list_roots = False
-    if not (req.copy or req.list or req.list_roots):
-        raise RequestError("the request names nothing to copy or list")
+    for word in ("only", "skip", "find"):
+        for pat in getattr(req, word):
+            if re.search(r"[\\/]", pat) or pat in (".", ".."):
+                raise RequestError(f"{word}: {pat!r} is a path; {word} takes names or patterns (*.raw, fragpipe)")
+    if (req.only or req.skip) and not req.copy:
+        raise RequestError("only and skip narrow a copy; the request copies nothing")
+    if req.since is not None and not (req.copy or req.find):
+        raise RequestError("since narrows a copy or a find; the request has neither")
+    if not (req.copy or req.list or req.list_roots or req.find):
+        raise RequestError("the request names nothing to copy, list or find")
     return req
 
 
@@ -281,6 +362,8 @@ class Plan:
     listings: list[Path] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)   # each one stops the request before anything is copied
     skipped: list[str] = field(default_factory=list)    # links and the synced folder itself, left out of a folder
+    waiting: list[Item] = field(default_factory=list)   # changed in the last SETTLE_S: maybe still being written
+    filtered: int = 0                                   # files left out by only / skip / since
     dest: Path | None = None
 
     @property
@@ -300,9 +383,10 @@ def _allowed(path: str, roots: list[Path], folder: Path) -> str | None:
     return None
 
 
-def _walk(top: Path, folder: Path, plan: Plan) -> list[tuple[Path, int]]:
-    """Every file under top, without following links; the synced folder left out."""
-    out: list[tuple[Path, int]] = []
+def _walk(top: Path, folder: Path, plan: Plan, req: Request | None = None) -> list[tuple[Path, os.stat_result]]:
+    """Every file under top that the request wants (only / skip / since), without following links; the synced
+    folder left out, and folders named in `skip` not gone into."""
+    out: list[tuple[Path, os.stat_result]] = []
     fk = _key(folder)
     for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
         keep = []
@@ -312,6 +396,8 @@ def _walk(top: Path, folder: Path, plan: Plan) -> list[tuple[Path, int]]:
                 plan.skipped.append(f"{full}: a link, not followed")
             elif _key(full) == fk or _within(full, folder):
                 plan.skipped.append(f"{full}: the synced folder itself")
+            elif req is not None and req.skips_dir(d):
+                plan.filtered += 1
             else:
                 keep.append(d)
         dirnames[:] = sorted(keep)
@@ -321,9 +407,14 @@ def _walk(top: Path, folder: Path, plan: Plan) -> list[tuple[Path, int]]:
                 plan.skipped.append(f"{full}: a link, not followed")
                 continue
             try:
-                out.append((Path(full), os.stat(full).st_size))
+                st = os.stat(full)
             except OSError as exc:
                 plan.skipped.append(f"{full}: can't be read ({exc.strerror or exc})")
+                continue
+            if req is not None and not req.wants(f, st.st_mtime):
+                plan.filtered += 1
+                continue
+            out.append((Path(full), st))
             if len(out) > MAX_FILES:
                 return out
     return out
@@ -336,9 +427,16 @@ def _is_reparse(path: str) -> bool:
         return False
 
 
-def plan(req: Request, request_name: str, folder: Path, roots: list[Path], s: dict) -> Plan:
-    """What the request will copy and list. Every problem is collected; any problem means nothing is copied."""
+def plan(req: Request, request_name: str, folder: Path, roots: list[Path], s: dict,
+         now: float | None = None) -> Plan:
+    """What the request will copy and list. Every problem is collected; any problem means nothing is copied.
+    A file changed in the last SETTLE_S seconds goes to `waiting`, not `items`: it may still be being written."""
+    now = time.time() if now is None else now
     p = Plan()
+
+    def add(src: Path, dst: Path, st: os.stat_result) -> None:
+        (p.waiting if now - st.st_mtime < SETTLE_S else p.items).append(Item(src, dst, st.st_size))
+
     try:
         sub = safe_subfolder(req.to) if req.to else default_subfolder(request_name)
     except RequestError as exc:
@@ -365,10 +463,14 @@ def plan(req: Request, request_name: str, folder: Path, roots: list[Path], s: di
                 p.skipped.append(f"{m}: a link, not followed")
             elif os.path.isdir(m):
                 base = Path(m)
-                for f, size in _walk(base, folder, p):
-                    p.items.append(Item(f, p.dest / base.name / f.relative_to(base), size))
+                for f, st in _walk(base, folder, p, req):
+                    add(f, p.dest / base.name / f.relative_to(base), st)
             else:
-                p.items.append(Item(Path(m), p.dest / Path(m).name, os.stat(m).st_size))
+                st = os.stat(m)
+                if m != path and not req.wants(os.path.basename(m), st.st_mtime):
+                    p.filtered += 1  # a pattern's match; a file named outright is copied as asked
+                    continue
+                add(Path(m), p.dest / Path(m).name, st)
     for path in req.list:
         why = _allowed(path, roots, folder)
         if why:
@@ -379,10 +481,13 @@ def plan(req: Request, request_name: str, folder: Path, roots: list[Path], s: di
             p.listings.append(Path(path))
     if req.list_roots:
         p.listings.extend(roots)
-    if len(p.items) > MAX_FILES:
+    if req.copy and not p.problems and not (p.items or p.waiting):
+        p.problems.append("found no file to copy" + (f" ({p.filtered:,} left out by only / skip / since)"
+                                                     if req.filtered else " (the folders are empty)"))
+    if len(p.items) + len(p.waiting) > MAX_FILES:
         p.problems.append(f"more than {MAX_FILES:,} files; ask for fewer folders at a time")
     seen: dict[str, Path] = {}
-    for it in p.items:  # two sources that would land on one name (a pattern over several folders)
+    for it in p.items + p.waiting:  # two sources that would land on one name (a pattern over several folders)
         k = os.path.normcase(str(it.dst))
         if k in seen and seen[k] != it.src:
             p.problems.append(f"{seen[k]} and {it.src} would both be copied to {it.dst.relative_to(p.dest)}; "
@@ -433,6 +538,13 @@ class Outcome:
     problems: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     listing: list[str] = field(default_factory=list)
+    found: list[str] = field(default_factory=list)
+    waiting: list[Item] = field(default_factory=list)
+    filtered: int = 0
+    left: int = 0                  # files not reached because the request was cancelled
+    sums: Path | None = None       # SHA256SUMS_<request>.txt beside the copies
+    hashes: list[tuple[Item, str]] = field(default_factory=list)   # every file copied or already there, its SHA-256
+    narrowed: str = ""             # only / skip / since, as the request said them
     total: int = 0
 
     @property
@@ -447,14 +559,17 @@ def _sha256(path: Path) -> str:
 
 
 def copy_item(it: Item) -> tuple[str, str]:
-    """('copied', sha) | ('same', '') | ('differ', '') | ('failed', why). Never replaces a file at the destination."""
+    """('copied', sha) | ('same', sha) | ('differ', '') | ('failed', why). Never replaces a file at the
+    destination."""
     from ionomos.atlas import _copy_verified, _fs
 
     try:
         if os.path.lexists(_fs(it.dst)):
             st = os.stat(_fs(it.dst))
-            if st.st_size == os.stat(_fs(it.src)).st_size and _sha256(it.dst) == _sha256(it.src):
-                return "same", ""
+            if st.st_size == os.stat(_fs(it.src)).st_size:
+                sha = _sha256(it.dst)
+                if sha == _sha256(it.src):
+                    return "same", sha
             return "differ", ""
         os.makedirs(_fs(it.dst.parent), exist_ok=True)
         return "copied", _copy_verified(it.src, it.dst)
@@ -498,6 +613,86 @@ def listing(folder: Path, depth: int, sync_folder: Path) -> list[str]:
     return out
 
 
+def find(patterns: list[str], roots: list[Path], sync_folder: Path, since: float | None = None,
+         clock=time.monotonic) -> list[str]:
+    """Files and folders under the roots whose name matches a pattern (no * or ?: the name contains it), newest
+    first, a line each (date, size or 'folder', full path). Links are not followed, the synced folder is left out,
+    and it stops at FIND_MAX_RESULTS matches, FIND_MAX_ENTRIES names or FIND_MAX_S seconds, saying so."""
+    pats = [p.lower() if any(c in p for c in "*?[") else f"*{p.lower()}*" for p in patterns]
+    hits: dict[str, tuple[float, str]] = {}
+    looked, t0, stopped = 0, clock(), ""
+    # links are not followed, so a folder reached by walking is where its plain path says: compare those (realpath
+    # on every folder of a whole drive would spend the time limit)
+    sync = {os.path.normcase(os.path.abspath(x)) for x in (sync_folder, os.path.realpath(sync_folder))}
+
+    def keep(d: str) -> bool:
+        full = os.path.normcase(os.path.abspath(d))
+        if full in sync or any(full.startswith(k.rstrip(os.sep) + os.sep) for k in sync):
+            return False
+        return not (os.path.islink(d) or _is_reparse(d))
+
+    for root in roots:
+        if stopped:
+            break
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if keep(os.path.join(dirpath, d)))
+            for name, is_dir in [(d, True) for d in dirnames] + [(f, False) for f in sorted(filenames)]:
+                looked += 1
+                low = name.lower()
+                if not any(fnmatch.fnmatchcase(low, p) for p in pats):
+                    continue
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if since is not None and st.st_mtime < since:
+                    continue
+                what = "folder" if is_dir else _size(st.st_size)
+                line = f"  {datetime.fromtimestamp(st.st_mtime):%Y-%m-%d %H:%M}  {what:>10}  {full}{os.sep if is_dir else ''}"
+                hits.setdefault(os.path.normcase(full), (st.st_mtime, line))
+            if len(hits) >= FIND_MAX_RESULTS:
+                stopped = f"stopped at {FIND_MAX_RESULTS} matches; ask with a narrower name"
+            elif looked >= FIND_MAX_ENTRIES:
+                stopped = f"stopped after looking at {FIND_MAX_ENTRIES:,} names; ask with since: or a narrower name"
+            elif clock() - t0 > FIND_MAX_S:
+                stopped = f"stopped after {FIND_MAX_S:g} seconds; ask with since: or a narrower name"
+            if stopped:
+                break
+    rows = sorted(hits.values(), key=lambda r: (-r[0], r[1].lower()))[:FIND_MAX_RESULTS]
+    head = f"find {', '.join(patterns)} in {', '.join(map(str, roots))}: {len(rows)} found"
+    return [head] + [r[1] for r in rows] + ([f"  ... {stopped}"] if stopped else [])
+
+
+def write_sums(o: Outcome, name: str) -> Path | None:
+    """SHA256SUMS_<request>.txt in the copies' folder: a line per file copied or already there, as `shasum -a 256
+    -c` reads it (paths from that folder, with /). Never over a different file of the same name."""
+    rows = [(sha, it) for it, sha in o.hashes if sha]
+    if not rows or o.dest is None:
+        return None
+    lines = []
+    for sha, it in sorted(rows, key=lambda r: str(r[1].dst).lower()):
+        try:
+            rel = it.dst.relative_to(o.dest).as_posix()
+        except ValueError:
+            continue
+        lines.append(f"{sha}  {rel}")
+    data = ("\n".join(lines) + "\n").encode("utf-8")
+    stem = Path(name).stem
+    for n in range(1, 100):
+        target = o.dest / (f"SHA256SUMS_{stem}.txt" if n == 1 else f"SHA256SUMS_{stem} ({n}).txt")
+        try:
+            if target.exists() and target.read_bytes() != data:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _write(target, data.decode("utf-8"))
+            return target
+        except OSError as exc:
+            log.warning("fetch %s: can't write %s: %s", name, target, exc)
+            return None
+    return None
+
+
 def result_text(o: Outcome, host: str = "") -> str:
     host = host or socket.gethostname()
     L = [f"Ionomos fetch: {o.state}", ""]
@@ -508,11 +703,19 @@ def result_text(o: Outcome, host: str = "") -> str:
         L.append(f"finished:  {o.ended:%Y-%m-%d %H:%M:%S} ({secs // 60} min {secs % 60} s)")
     if o.dest is not None:
         L.append(f"copies in: {o.dest}")
-    if o.copied or o.same or o.differ or o.failed or o.total:
+    if o.narrowed:
+        L.append(f"narrowed:  {o.narrowed} ({o.filtered:,} file(s) or folder(s) left out by it)")
+    if o.copied or o.same or o.differ or o.failed or o.waiting or o.total:
         done_b = sum(i.size for i, _ in o.copied)
         L.append(f"summary:   {len(o.copied)} copied ({_size(done_b)}), {len(o.same)} already there, "
-                 f"{len(o.differ)} not copied (a different file has the name), {len(o.failed)} failed; "
-                 f"{_size(o.total)} asked for")
+                 f"{len(o.differ)} not copied (a different file has the name), {len(o.failed)} failed, "
+                 f"{len(o.waiting)} not yet (still being written); {_size(o.total)} asked for")
+    if o.sums is not None:
+        L.append(f"checksums: {o.sums.name} beside the copies (on a Mac, in that folder: shasum -a 256 -c "
+                 f"'{o.sums.name}')")
+    if o.state == CANCELLED:
+        L += ["", f"The request was deleted from {names.FETCH_WORKING_DIR}, so copying stopped; {o.left} file(s) "
+                  "were not reached. What was copied stays; drop the request again to go on."]
     if o.problems:
         L += ["", "Nothing was copied, because:"] + [f"  - {p}" for p in o.problems]
         L += ["", "Fix the request and drop it into ionomos-requests again."]
@@ -526,6 +729,10 @@ def result_text(o: Outcome, host: str = "") -> str:
     if o.failed:
         L += ["", "FAILED (drop the request again to try these again; what was copied is not copied twice)"]
         L += [f"  {it.src}  ->  {rel(it)}: {why}" for it, why in o.failed]
+    if o.waiting:
+        L += ["", f"NOT YET: changed in the last {SETTLE_S / 60:g} minutes, so maybe still being written (an "
+                  "instrument acquiring it, a copy running); drop the request again later for these"]
+        L += [f"  {it.src}" for it in o.waiting]
     if o.differ:
         L += ["", "NOT COPIED: a different file with this name is already there (it was left as it is; ask with "
                   "another `to:` to get both)"]
@@ -540,6 +747,8 @@ def result_text(o: Outcome, host: str = "") -> str:
         L += ["", "left out"] + [f"  {x}" for x in o.skipped[:200]]
     if o.listing:
         L += ["", "listing (newest first)"] + o.listing
+    if o.found:
+        L += ["", "found (newest first)"] + o.found
     return "\n".join(L) + "\n"
 
 
@@ -617,7 +826,19 @@ What a request can say
   list PATH     what is in a folder on the PC, newest first, written into the result
   list          (alone) the folders this PC lets requests read
   depth N       how many levels a listing goes down (1 to 3; default 1)
+  find NAME     files and folders whose name holds NAME (or matches a pattern like *_QC_*.raw), anywhere
+                the PC lets requests read, newest first
   to NAME       the folder under ionomos-copies the copies go into (default: the request's name)
+  only *.raw    of the folders and patterns copied, only files with these names (several: [*.raw, *.tsv])
+  skip *.mzBIN  ... and not these; a folder named here is not gone into (skip: [fragpipe, *.d])
+  since 3 days  ... and only files changed since then (today, yesterday, 12 hours, 2 weeks, 2026-12-01);
+                with find, only what changed since then
+
+For example, this week's raw files of one folder, without the search results:
+
+    copy D:\\Sam
+    only *.raw
+    since 7 days
 
 What happens
   - Within a minute or so the PC moves the request to ionomos-requests\\working, then to done\\ (or not-done\\)
@@ -627,6 +848,12 @@ What happens
     already there with the same content is kept; one with a different content is named in the result and left.
   - Only folders the PC allows (fetch.sources) can be copied or listed. Nothing in a request is ever run.
   - A request that fails part way can be dropped again: what was copied is not copied twice.
+  - A file changed in the last two minutes (an instrument still acquiring it) is not copied yet; the result
+    names it under NOT YET. Drop the request again later for it.
+  - To stop a request, delete it from ionomos-requests\\working: copying stops after the file being copied,
+    and the result says CANCELLED.
+  - SHA256SUMS_<request>.txt beside the copies holds each file's checksum. On a Mac, in that folder:
+    shasum -a 256 -c SHA256SUMS_<request>.txt
   - STATUS.txt says when the PC last looked here. If it is old, Ionomos is not running on the PC.
 """
 
@@ -658,15 +885,28 @@ def prepare(folder: Path) -> Path:
     return rq
 
 
+def _narrowed(req: Request) -> str:
+    parts = []
+    if req.only:
+        parts.append("only " + ", ".join(req.only))
+    if req.skip:
+        parts.append("skip " + ", ".join(req.skip))
+    if req.since is not None:
+        parts.append(f"since {req.since_text} ({datetime.fromtimestamp(req.since):%Y-%m-%d %H:%M})")
+    return "; ".join(parts)
+
+
 def handle(path: Path, cfg, s: dict | None = None, dry_run: bool = False, on_progress=None,
            stop: threading.Event | None = None) -> Outcome:
     """Do one request already in working\\ (or, dry_run, anywhere: then nothing is written or moved). Its result is
-    written beside it while it runs; at the end both go to done\\ or not-done\\."""
+    written beside it while it runs; at the end both go to done\\ or not-done\\. Deleting the request from
+    working\\ while it runs cancels it: copying stops after the file being copied."""
     s = s or settings(cfg)
     folder = Path(s["folder"])
     roots = sources(cfg, s)
     o = Outcome(request=path.name)
     result = path.with_name(path.name + RESULT_SUFFIX)
+    req = None
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
         req = parse(text)
@@ -679,27 +919,36 @@ def handle(path: Path, cfg, s: dict | None = None, dry_run: bool = False, on_pro
         p = None
     if p is not None:
         o.dest, o.problems, o.skipped, o.total = p.dest, list(p.problems), list(p.skipped), p.total
-    if o.problems or dry_run:
-        o.state = NOT_DONE if o.problems else IN_PROGRESS
-        if dry_run:
-            o.copied = [(it, "") for it in (p.items if p else [])]  # what would be copied
-            if p:
-                for d in p.listings:
-                    o.listing += listing(d, req.depth, folder)
-            return o
+        o.waiting, o.filtered, o.narrowed = list(p.waiting), p.filtered, _narrowed(req)
+    if o.problems and not dry_run:
+        o.state = NOT_DONE
         return _finish(path, result, o)
-    last_write = 0.0
-    for d in p.listings:
-        o.listing += listing(d, req.depth, folder)
+    if p is not None:
+        for d in p.listings:
+            o.listing += listing(d, req.depth, folder)
+        if req.find:
+            o.found = find(req.find, roots, folder, req.since)
+    if dry_run:
+        o.state = NOT_DONE if o.problems else IN_PROGRESS
+        o.copied = [(it, "") for it in (p.items if p else [])]  # what would be copied
+        return o
+    last_write = time.monotonic()
     for i, it in enumerate(p.items):
         if stop is not None and stop.is_set():
             o.failed += [(x, "Ionomos stopped; the request goes on when it starts again") for x in p.items[i:]]
             break
+        if not path.exists():
+            o.state, o.left = CANCELLED, len(p.items) - i
+            log.info("fetch %s: deleted from %s; cancelled with %d file(s) to go", path.name,
+                     names.FETCH_WORKING_DIR, o.left)
+            break
         what, extra = copy_item(it)
         if what == "copied":
             o.copied.append((it, extra))
+            o.hashes.append((it, extra))
         elif what == "same":
             o.same.append(it)
+            o.hashes.append((it, extra))
         elif what == "differ":
             o.differ.append(it)
         else:
@@ -707,19 +956,21 @@ def handle(path: Path, cfg, s: dict | None = None, dry_run: bool = False, on_pro
             log.warning("fetch %s: %s not copied: %s", path.name, it.src, extra)
         if on_progress is not None:
             on_progress(f"{path.name}: {i + 1} of {len(p.items)} files")
-        if time.monotonic() - last_write > PROGRESS_EVERY_S:
+        if time.monotonic() - last_write > PROGRESS_EVERY_S and path.exists():
             last_write = time.monotonic()
             try:
                 _write(result, result_text(o))
             except OSError:
                 pass
-    if stop is not None and stop.is_set() and o.failed:
+    o.sums = write_sums(o, path.name)
+    if o.state != CANCELLED and stop is not None and stop.is_set() and o.failed:
         try:
             _write(result, result_text(o))
         except OSError:
             pass
-        return o  # stays in working\, done again at the next start
-    o.state = DONE if not (o.failed or o.differ) else DONE_WITH_PROBLEMS
+        return o  # stays in working\\, done again at the next start
+    if o.state != CANCELLED:
+        o.state = DONE if not (o.failed or o.differ or o.waiting) else DONE_WITH_PROBLEMS
     return _finish(path, result, o)
 
 
@@ -728,10 +979,10 @@ def _finish(path: Path, result: Path, o: Outcome) -> Outcome:
     rq = path.parent.parent if path.parent.name == names.FETCH_WORKING_DIR else path.parent
     where = rq / (names.FETCH_NOT_DONE_DIR if o.state == NOT_DONE else names.FETCH_DONE_DIR)
     _write(result, result_text(o))
-    moved = _move_new(path, where / path.name)
-    _move_new(result, where / (moved.name + RESULT_SUFFIX))
-    log.info("fetch %s: %s (%d copied, %d already there, %d differ, %d failed)", path.name, o.state,
-             len(o.copied), len(o.same), len(o.differ), len(o.failed))
+    name = _move_new(path, where / path.name).name if path.exists() else path.name  # gone: cancelled
+    _move_new(result, where / (name + RESULT_SUFFIX))
+    log.info("fetch %s: %s (%d copied, %d already there, %d differ, %d failed, %d not yet)", path.name, o.state,
+             len(o.copied), len(o.same), len(o.differ), len(o.failed), len(o.waiting))
     return o
 
 
@@ -914,11 +1165,15 @@ def run_cli(args) -> int:
             print(result_text(o), end="")
             return 1
         print(f"would copy {len(o.copied)} file(s), {_size(o.total)}, into {o.dest}")
+        if o.narrowed:
+            print(f"narrowed by {o.narrowed}: {o.filtered:,} left out")
         for it, _ in o.copied[:50]:
             print(f"  {it.src}  ->  {it.dst.relative_to(o.dest) if o.dest else it.dst}")
         if len(o.copied) > 50:
             print(f"  ... and {len(o.copied) - 50} more")
-        for line in o.listing:
+        for it in o.waiting:
+            print(f"  not yet (changed in the last {SETTLE_S / 60:g} minutes): {it.src}")
+        for line in o.listing + o.found:
             print(line)
         for x in o.skipped[:20]:
             print(f"  left out: {x}")

@@ -21,11 +21,12 @@ def fx(lab):
     (run / "fragpipe").mkdir(parents=True)
     (run / "a_1.raw").write_bytes(b"A" * 1000)
     (run / "a_2.raw").write_bytes(b"B" * 2000)
-    (run / "fragpipe" / "psm.tsv").write_text("x\ty\n")
+    (run / "fragpipe" / "psm.tsv").write_bytes(b"x\ty\n")
     (lab["general"] / "Sam" / "QC").mkdir()
     for i in (1, 2):
         (lab["general"] / "Sam" / "QC" / f"hela_{i}.raw").write_bytes(bytes([i]) * 100)
     (lab["general"] / "Sam" / "QC" / "notes.txt").write_text("n")
+    _age(lab["general"] / "Sam", 3600)  # finished runs: not changed for an hour
     d = dict(lab["cfg_dict"], fetch={"enabled": True, "folder": str(synced), "min_free_gb": 0})
     lab["cfg_path"].write_text(yaml.safe_dump(d))
     cfg = load(lab["cfg_path"])
@@ -41,8 +42,16 @@ def _drop(fx, name: str, text: str, age: float = 60) -> Path:
     return p
 
 
-def _files(root: Path) -> dict[str, bytes]:
-    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+def _age(root: Path, secs: float) -> None:
+    t = time.time() - secs
+    for p in [root, *root.rglob("*")]:
+        os.utime(p, (t, t))
+
+
+def _files(root: Path, sums: bool = False) -> dict[str, bytes]:
+    """The files under root; the SHA256SUMS_ lists only when asked."""
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*"))
+            if p.is_file() and (sums or not p.name.startswith("SHA256SUMS_"))}
 
 
 # ------------------------------------------------------------------------------------------- settings --
@@ -279,3 +288,148 @@ def test_the_drive_sweep_never_searches_the_synced_folder(fx):
 
     ex = atlassweep.exclusions(atlas.settings(fx["cfg"]), env={}, cfg=fx["cfg"])
     assert str(fx["synced"]) in ex
+
+
+# ------------------------------------------------------------------------ narrowing, find, cancel, sums --
+
+
+def test_parse_the_new_words():
+    r = fetch.parse("copy D:\\Sam\nonly: [*.raw, *.tsv]\nskip:\n  - fragpipe\n  - '*.mzBIN'\nsince: 3 days\n")
+    assert (r.only, r.skip, r.since_text) == (["*.raw", "*.tsv"], ["fragpipe", "*.mzBIN"], "3 days")
+    assert abs(r.since - (time.time() - 3 * 86400)) < 5
+    r = fetch.parse("find isoDTB\nfind: [*_QC_*.raw]\nsince yesterday\n")
+    assert r.find == ["isoDTB", "*_QC_*.raw"] and not r.copy
+    assert fetch.parse("copy \u201cD:\\Sam\\with space\u201d\n").copy == ["D:\\Sam\\with space"]  # a phone's quotes
+    for text, msg in (("copy D:\\a\nonly D:\\a\\*.raw\n", "is a path"), ("only *.raw\nfind x\n", "narrow a copy"),
+                      ("list D:\\a\nsince 2 days\n", "neither"), ("copy D:\\a\nsince: soon\n", "isn't a time"),
+                      ("copy D:\\a\nsince:\n  - today\n", "one time")):
+        with pytest.raises(fetch.RequestError, match=msg):
+            fetch.parse(text)
+
+
+@pytest.mark.parametrize("text, back_s", [("12 hours", 12 * 3600), ("2 weeks", 14 * 86400), ("1 day ago", 86400),
+                                          ("3d", 3 * 86400)])
+def test_since_relative(text, back_s):
+    now = fetch.datetime(2026, 12, 20, 15, 0)
+    assert fetch.parse_since(text, now) == now.timestamp() - back_s
+
+
+def test_since_dates_and_days():
+    now = fetch.datetime(2026, 12, 20, 15, 0)
+    assert fetch.parse_since("today", now) == fetch.datetime(2026, 12, 20).timestamp()
+    assert fetch.parse_since("Yesterday", now) == fetch.datetime(2026, 12, 19).timestamp()
+    assert fetch.parse_since("2026-12-01", now) == fetch.datetime(2026, 12, 1).timestamp()
+    assert fetch.parse_since("2026-12-01 14:30", now) == fetch.datetime(2026, 12, 1, 14, 30).timestamp()
+
+
+def test_only_skip_and_since_narrow_a_copy(fx):
+    run = fx["run"]
+    _drop(fx, "raws.txt", f"copy {run}\nonly *.RAW\n")              # names are matched without case
+    (o,) = fetch.FetchLoop(lambda: fx["cfg"]).run_once()
+    assert o.state == fetch.DONE and sorted(_files(fx["copies"] / "raws")) == \
+        ["20261210_isoDTB_X/a_1.raw", "20261210_isoDTB_X/a_2.raw"]
+    assert o.filtered == 1 and "only *.RAW" in fetch.result_text(o)
+    _drop(fx, "nofp.txt", f"copy {run}\nskip fragpipe\n")           # a folder named in skip is not gone into
+    (o,) = fetch.FetchLoop(lambda: fx["cfg"]).run_once()
+    assert sorted(_files(fx["copies"] / "nofp")) == ["20261210_isoDTB_X/a_1.raw", "20261210_isoDTB_X/a_2.raw"]
+    old = time.time() - 10 * 86400
+    os.utime(run / "a_1.raw", (old, old))
+    _drop(fx, "recent.txt", f"copy {run}\nsince 2 days\n")
+    (o,) = fetch.FetchLoop(lambda: fx["cfg"]).run_once()
+    assert sorted(_files(fx["copies"] / "recent")) == ["20261210_isoDTB_X/a_2.raw", "20261210_isoDTB_X/fragpipe/psm.tsv"]
+    # a pattern's matches are narrowed; a file named outright is copied as asked
+    _drop(fx, "named.txt", f"copy {run / 'a_1.raw'}\ncopy {fx['general'] / 'Sam' / 'QC' / '*'}\nonly *.raw\n")
+    (o,) = fetch.FetchLoop(lambda: fx["cfg"]).run_once()
+    assert sorted(_files(fx["copies"] / "named")) == ["a_1.raw", "hela_1.raw", "hela_2.raw"]
+
+
+def test_a_copy_that_finds_nothing_is_not_done(fx):
+    _drop(fx, "none.txt", f"copy {fx['run']}\nonly *.d\n")
+    (o,) = fetch.FetchLoop(lambda: fx["cfg"]).run_once()
+    assert o.state == fetch.NOT_DONE and "found no file to copy (3 left out" in o.problems[0]
+
+
+def test_a_file_still_being_written_is_not_copied_yet(fx):
+    (fx["run"] / "a_2.raw").write_bytes(b"B" * 2500)  # the instrument still writing it
+    _drop(fx, "live.txt", f"copy {fx['run']}\n")
+    (o,) = fetch.FetchLoop(lambda: fx["cfg"]).run_once()
+    assert o.state == fetch.DONE_WITH_PROBLEMS and [i.src.name for i in o.waiting] == ["a_2.raw"]
+    assert "a_2.raw" not in str(_files(fx["copies"] / "live"))
+    assert "NOT YET" in fetch.result_text(o) and "1 not yet" in fetch.result_text(o)
+    _age(fx["run"], 3600)  # acquired; dropped again, only it is copied
+    _drop(fx, "live.txt", f"copy {fx['run']}\n")
+    (o,) = fetch.FetchLoop(lambda: fx["cfg"]).run_once()
+    assert o.state == fetch.DONE and [i.dst.name for i, _ in o.copied] == ["a_2.raw"] and len(o.same) == 2
+
+
+def test_deleting_the_request_from_working_cancels_it(fx):
+    _drop(fx, "oops.txt", f"copy {fx['run']}\n")
+    w = fetch.claim(fx["rq"] / "oops.txt")
+
+    def delete_it(_msg):
+        if w.exists():
+            w.unlink()  # the person deletes it from working\ at home; the sync app deletes it on the PC
+
+    o = fetch.handle(w, fx["cfg"], on_progress=delete_it)
+    assert o.state == fetch.CANCELLED and len(o.copied) == 1 and o.left == 2
+    (res,) = (fx["rq"] / "done").glob("*.result.txt")
+    assert res.read_text().startswith("Ionomos fetch: CANCELLED") and "2 file(s)" in res.read_text()
+    assert not list((fx["rq"] / "working").iterdir())
+
+
+def test_the_checksum_list_checks_every_copy(fx):
+    import hashlib
+
+    _drop(fx, "sums.txt", f"copy {fx['run']}\nto: a b\n")
+    (o,) = fetch.FetchLoop(lambda: fx["cfg"]).run_once()
+    dest = fx["copies"] / "a b"
+    assert o.sums is not None and o.sums.parent == dest and o.sums.name.startswith("SHA256SUMS_")
+    lines = o.sums.read_text().splitlines()
+    assert len(lines) == 3
+    for line in lines:  # shasum -a 256 -c reads: <sha>  <path from this folder, with />
+        sha, rel = line.split("  ", 1)
+        assert hashlib.sha256((dest / rel).read_bytes()).hexdigest() == sha and "\\" not in rel
+    assert "shasum -a 256 -c" in fetch.result_text(o)
+    _drop(fx, "sums.txt", f"copy {fx['run']}\nto: a b\n")  # again: all already there, a second list
+    (o2,) = fetch.FetchLoop(lambda: fx["cfg"]).run_once()
+    assert len(o2.same) == 3 and o2.sums.read_text() == o.sums.read_text()  # the same list, kept
+
+
+def test_find_by_name_across_the_sources(fx):
+    (fx["synced"] / "hela_copy.raw").write_bytes(b"x")  # in the synced folder: never found
+    s = dict(fx["s"], sources=[str(fx["root"])])
+    cfg = fx["cfg"]
+    cfg.fetch["sources"] = [str(fx["root"])]
+    _drop(fx, "where.txt", "find hela\nfind *.tsv\n")
+    (o,) = fetch.FetchLoop(lambda: cfg).run_once()
+    assert o.state == fetch.DONE and not o.copied
+    text = "\n".join(o.found)
+    assert "hela_1.raw" in text and "hela_2.raw" in text and "psm.tsv" in text and "hela_copy" not in text
+    assert o.found[0].endswith("3 found")
+    found = fetch.find(["isodtb"], [fx["general"]], fx["synced"])  # a folder, without case
+    assert found[0].endswith("1 found") and found[1].endswith("20261210_isoDTB_X" + os.sep)
+    assert fetch.find(["hela"], [fx["general"]], fx["synced"], since=time.time())[0].endswith("0 found")
+    assert s["sources"]
+
+
+def test_find_stops_at_its_limits(fx, monkeypatch):
+    monkeypatch.setattr(fetch, "FIND_MAX_RESULTS", 1)
+    out = fetch.find(["*.raw"], [fx["general"]], fx["synced"])
+    assert out[0].endswith("1 found") and "stopped at 1 matches" in out[-1]
+    monkeypatch.setattr(fetch, "FIND_MAX_RESULTS", 500)
+    ticks = iter(range(0, 10_000, 1000))
+    out = fetch.find(["*.raw"], [fx["general"]], fx["synced"], clock=lambda: next(ticks))
+    assert "stopped after" in out[-1]
+
+
+def test_try_shows_what_is_narrowed_and_not_yet(fx, capsys):
+    from ionomos.cli import main
+
+    (fx["run"] / "a_2.raw").write_bytes(b"B")
+    req = fx["root"] / "r.txt"
+    req.write_text(f"copy {fx['run']}\nskip *.tsv\nfind hela\n")
+    assert main(["--config", str(fx["cfg_path"]), "fetch", "try", str(req)]) == 0
+    out = capsys.readouterr().out
+    assert "would copy 1 file(s)" in out and "skip *.tsv: 1 left out" in out
+    assert "not yet" in out and "hela_1.raw" in out
+    assert not fx["copies"].exists() or not _files(fx["copies"], sums=True)

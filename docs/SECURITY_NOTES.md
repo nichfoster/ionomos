@@ -21,13 +21,16 @@ round-4 security audit (2026-10-15); keep it in step with the code.
 ## Fetch requests (`fetch.py`, D136)
 
 A request arrives through a synced folder, so whoever can write there writes it. **Protected:** nothing in a
-request is run (it is parsed for `copy`, `list`, `to`, `depth` and refused whole on anything else); nothing on the
+request is run (it is parsed for `copy`, `list`, `find`, `to`, `depth`, `only`, `skip`, `since` and refused whole
+on anything else; `find`, `only` and `skip` take names, never paths, and are matched with `fnmatch`, not a regular
+expression or a shell); nothing on the
 PC is changed (sources are only read); only paths inside `fetch.sources` (or `paths.users_root`) after `realpath`
 are read, so `..`, links and junctions can't lead out, and links inside a copied folder are not followed; `to:` is
 a folder name under `ionomos-copies`, checked part by part (no `..`, no drive, no character Windows refuses);
 nothing at the destination is overwritten; `max_gb` and `min_free_gb` bound one request. **Not protected:** anyone
 who can write into the requests folder can have anything in the sources copied into that synced folder, and read
-the listing of any source folder; that is the feature. Keep the folder to the people who may see the data and the
+the listing of any source folder or search the sources' file names with `find` (bounded in matches and time); that
+is the feature. Keep the folder to the people who may see the data and the
 sources to what should be reachable. Tests: `tests/test_fetch.py`.
 
 ## The troubleshooting bundle, made on the lab's PC (`bundle.py`, D63)

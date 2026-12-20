@@ -70,34 +70,75 @@ list D:\Sam
 | `list PATH` | what is in a folder on the PC, newest first, with dates and sizes, written into the result |
 | `list` (alone) | the folders this PC lets requests read |
 | `depth N` | how many levels a listing goes down: 1 (default) to 3 |
+| `find NAME` | files and folders whose name holds `NAME` (without case), or matches a pattern such as `*_QC_*.raw`, anywhere in the sources; newest first, written into the result. At most 500 matches, 2 million names looked at or two minutes |
 | `to NAME` | the folder under `ionomos-copies` the copies go into; default: the request's file name. `a/b` makes a subfolder |
+| `only PATTERN` | of the folders and patterns copied, only files whose name matches (`*.raw`; several: `[*.raw, *.tsv]`) |
+| `skip PATTERN` | ... and not these; a folder whose name matches is not gone into (`skip: [fragpipe, *.mzBIN]`) |
+| `since WHEN` | ... and only files changed since then: `today`, `yesterday`, `12 hours`, `3 days`, `2 weeks`, or a date `2026-12-01` (`2026-12-01 14:30`), on the PC's clock. With `find`, only what changed since then |
 | `# ...` | a note, ignored |
 
-A path may be in quotes (Explorer's **Copy as path** adds them). A folder lands as
+`only`, `skip` and `since` narrow what folders and patterns bring; a file named outright (`copy D:\Sam\x\a.raw`)
+is copied as asked. This week's raw files of one person, without the search results:
+
+```
+copy D:\Sam
+only *.raw
+since 7 days
+to sam-this-week
+```
+
+Not sure where a run is? Ask for it by name first, then copy what the result shows:
+
+```
+find isoDTB_X
+```
+
+A path may be in quotes (Explorer's **Copy as path** adds them; a phone's curly quotes work too). A folder lands as
 `ionomos-copies\<to>\<folder name>\...`, a file as `ionomos-copies\<to>\<file name>`.
 
 A request is understood whole or not done at all: an instruction it does not know (`delete:`, `move:`, `run:`), a
-path outside the sources, a path that is not there, more than `max_gb`, too little space or two files that would
-land on one name, and **nothing** is copied; the request goes to `not-done\` with every reason in its result.
+path outside the sources, a path that is not there, a copy that finds no file (after `only` / `skip` / `since`),
+more than `max_gb`, too little space or two files that would land on one name, and **nothing** is copied; the request goes to `not-done\` with every reason in its result.
 
 ## What you get back
 
 `done\<time>_<request>.result.txt` starts with one of
 
 - `Ionomos fetch: DONE` - everything asked for is in `ionomos-copies`, copied or already there;
-- `Ionomos fetch: DONE WITH PROBLEMS` - some files failed (a file still being written by the instrument, a read
-  error) or a different file with the same name was already there; each is listed;
+- `Ionomos fetch: DONE WITH PROBLEMS` - some files failed (a read error, a file that changed while it was copied),
+  were not copied yet (see below) or a different file with the same name was already there; each is listed;
+- `Ionomos fetch: CANCELLED` (in `done\`) - the request was deleted from `working\` while it ran (below);
 - `Ionomos fetch: NOT DONE` (in `not-done\`) - nothing was copied, and why.
 
-and lists every file: copied (with its size), already there, not copied and why, and the listing asked for. While
-a big request runs its result in `working\` is rewritten every minute.
+and lists every file: copied (with its size), already there, not yet, not copied and why, what `only` / `skip` /
+`since` left out (a count), and the listing and `find` matches asked for. While a big request runs its result in
+`working\` is rewritten every minute.
+
+**Not yet.** A file changed in the last two minutes may still be being written: an instrument acquiring it, a copy
+or FragPipe writing it. It is not copied; the result names it under `NOT YET`. Drop the request again once the run
+is over and only it is copied.
+
+**Checksums.** Beside the copies, `SHA256SUMS_<request>.txt` holds the SHA-256 of every file the request copied or
+found already there, one line each, paths from that folder. On a Mac, once the sync app has downloaded everything:
+
+```
+cd ~/Dropbox/<your folder>/ionomos-copies/<to>
+shasum -a 256 -c SHA256SUMS_<request>.txt
+```
+
+Every line should end in `OK`; one that does not is a file the sync app has not finished or damaged.
+
+**To stop a request** that is running (the wrong folder, far too much), delete it from
+`ionomos-requests\working\`. Copying stops after the file being copied; the result goes to `done\` and says
+`CANCELLED` with how many files were not reached. What was copied stays.
 
 **To try again**, drop the same request again: files already copied are found to be the same and are not copied
 twice, so only what failed or is new is copied.
 
 ## What it never does
 
-- **Nothing in a request is run.** A request is read as data: `copy`, `list`, `to` and `depth`, nothing else.
+- **Nothing in a request is run.** A request is read as data: `copy`, `list`, `find`, `to`, `depth`, `only`,
+  `skip` and `since`, nothing else.
 - **Nothing on the PC is changed.** Sources are only read; nothing is moved or deleted. The only files Ionomos
   writes are in your synced folder.
 - **Nothing is overwritten.** A file already in `ionomos-copies` with the same content (SHA-256) is kept as it
@@ -124,4 +165,5 @@ the folders you want reachable. SECURITY_NOTES.md has the threat model.
   `ionomos fetch once` does the waiting requests now, as the watcher would.
 - A request is read once it is complete: ten seconds after it was written, so a request typed straight into the
   folder on the PC is not read half way.
-- Limits: 100,000 files a request, 5,000 lines a listing.
+- Limits: 100,000 files a request, 5,000 lines a listing, 500 `find` matches (or 2 million names looked at, or
+  two minutes, whichever comes first).

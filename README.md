@@ -141,7 +141,8 @@ state machine and the on-disk layout.
 **Away from the PC**, the watcher can also copy files to you: drop a small
 request file (`copy D:\<user>\<experiment>`) into your own synced folder
 (Dropbox, OneDrive) and it copies what you named, from the folders you allowed,
-into that folder, with a result saying what was copied. Nothing in a request is
+into that folder, with a result saying what was copied. A request can also
+`find` a run by name, or narrow a copy (`only *.raw`, `since 7 days`). Nothing in a request is
 run, nothing on the PC is changed, nothing is overwritten (`ionomos fetch`,
 [docs/FETCH.md](docs/FETCH.md), D136).
 
