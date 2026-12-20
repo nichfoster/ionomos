@@ -1,0 +1,972 @@
+"""
+Fetch: copy files from this PC into a synced folder (Dropbox, OneDrive ...) when asked from somewhere else (D136,
+docs/FETCH.md).
+
+Someone away from the PC writes a small text file, a *request*, and drops it into `ionomos-requests\\` inside the
+synced folder named by `fetch.folder`. The synced folder brings it to the PC; Ionomos reads it, copies what it names
+into `ionomos-copies\\<request name>\\` beside it, and leaves the request in `ionomos-requests\\done\\` (or
+`not-done\\`) with a `.result.txt` that says what happened. The synced folder takes the copies and the result back.
+
+A request is data, never a program: it can say `copy`, `list` and `to`, nothing else, and nothing in it is run.
+Only folders in `fetch.sources` (default: `paths.users_root`) can be copied or listed, and nothing there is
+changed: they are only read. At the destination nothing is overwritten: a file already there with the same
+content is kept as it is, one with a different content is named in the result and left. Every copy goes through
+`<name>.partial`, is read back and compared (SHA-256) and only then takes its name (atlas._copy_verified).
+
+    copy:
+      - D:\\Sam\\20261210_isoDTB_X          a folder: copied whole, as copy-raws\\20261210_isoDTB_X\\...
+      - D:\\Sam\\QC\\*.raw                  a pattern: every match
+    to: december-runs                     optional: the folder under ionomos-copies (default: the request's name)
+    list: D:\\Sam                         what is in a folder (newest first), written into the result
+
+One line per path also works (`copy D:\\Sam\\x`, or the path alone), so a request can be typed on a phone.
+"""
+from __future__ import annotations
+
+import glob
+import logging
+import ntpath
+import os
+import re
+import socket
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from ionomos import __version__, names
+
+log = logging.getLogger("ionomos.fetch")
+
+DEFAULTS = {"enabled": False, "folder": "", "sources": [], "max_gb": 200, "min_free_gb": 20, "poll_seconds": 30}
+REQUEST_EXTS = (".txt", ".yaml", ".yml")
+RESULT_SUFFIX = ".result.txt"
+STABLE_S = 10.0             # a request unchanged this long (or written this long ago) is read
+STATUS_EVERY_S = 600.0      # STATUS.txt is rewritten at most this often while nothing changes
+PROGRESS_EVERY_S = 60.0     # the result of a request being copied is rewritten at most this often
+MAX_FILES = 100_000         # files in one request
+MAX_LIST_LINES = 5_000      # lines of one listing
+MAX_DEPTH = 3               # deepest `depth:` a listing takes
+KEYWORDS = ("copy", "list", "to", "depth")
+_BAD_NAME = re.compile(r'[<>:"|?*\\/\x00-\x1f]')
+
+# what the result's first line says
+DONE, DONE_WITH_PROBLEMS, NOT_DONE, IN_PROGRESS = "DONE", "DONE WITH PROBLEMS", "NOT DONE", "IN PROGRESS"
+
+
+class FetchError(ValueError):
+    """The `fetch:` block of config.yaml is wrong."""
+
+
+class RequestError(ValueError):
+    """A request can't be done as written; nothing of it was done."""
+
+
+# ------------------------------------------------------------------------------------------- settings --
+
+
+def _absolute(p: str) -> bool:
+    return ntpath.isabs(p) and bool(ntpath.splitdrive(p)[0]) or os.path.isabs(p)
+
+
+def settings_from(raw) -> dict:
+    """The `fetch:` block of config.yaml, checked; {} / None = the defaults (off). `folder` has no default: it is a
+    person's synced folder, and such paths have spaces (FragPipe never sees it, so spaces are fine)."""
+    out = dict(DEFAULTS, sources=[])
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        raise FetchError(f"must be a mapping ({', '.join(DEFAULTS)})")
+    bad = sorted(set(map(str, raw)) - set(DEFAULTS))
+    if bad:
+        raise FetchError(f"{bad[0]}: unknown setting (known: {', '.join(DEFAULTS)})")
+    v = raw.get("enabled")
+    if v is not None:
+        if not isinstance(v, bool):
+            raise FetchError("enabled must be true or false (without quotes)")
+        out["enabled"] = v
+    v = raw.get("folder")
+    if v is not None:
+        if not isinstance(v, str):
+            raise FetchError("folder must be a folder path, e.g. your Dropbox folder, 'C:\\Users\\<you>\\Dropbox\\"
+                             "<your folder>' (in quotes)")
+        v = v.strip()
+        if v and not _absolute(v):
+            raise FetchError(f"folder must be a full folder path (C:\\... or \\\\server\\share\\...), not {v!r}")
+        out["folder"] = v
+    v = raw.get("sources")
+    if v is not None:
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, (list, tuple)) or not all(isinstance(x, str) and x.strip() for x in v):
+            raise FetchError("sources must be a list of folders, e.g. ['D:\\'] (in quotes)")
+        bad_p = [x for x in v if not _absolute(x.strip())]
+        if bad_p:
+            raise FetchError(f"sources must hold full folder paths (C:\\... or \\\\server\\share\\...), not {bad_p[0]!r}")
+        out["sources"] = [x.strip() for x in v]
+    for k, lo, hi in (("max_gb", 1, 100_000), ("min_free_gb", 0, 100_000), ("poll_seconds", 5, 60)):
+        v = raw.get(k)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+            raise FetchError(f"{k} must be a number from {lo} to {hi}")
+        out[k] = float(v)
+    return out
+
+
+def settings(cfg) -> dict:
+    """The checked settings of a loaded Config (or of anything with a `fetch` dict); the defaults when absent."""
+    raw = getattr(cfg, "fetch", None)
+    try:
+        return settings_from(raw or None)
+    except FetchError:
+        return settings_from(None)
+
+
+def sources(cfg, s: dict | None = None) -> list[Path]:
+    """The folders a request may copy or list from: fetch.sources, else paths.users_root."""
+    s = s or settings(cfg)
+    if s["sources"]:
+        return [Path(x) for x in s["sources"]]
+    root = getattr(cfg, "users_root", None)
+    return [Path(root)] if root else []
+
+
+def requests_dir(folder: Path) -> Path:
+    return Path(folder) / names.FETCH_REQUESTS_DIR
+
+
+def copies_dir(folder: Path) -> Path:
+    return Path(folder) / names.FETCH_COPIES_DIR
+
+
+# ------------------------------------------------------------------------------------------ a request --
+
+
+@dataclass
+class Request:
+    copy: list[str] = field(default_factory=list)
+    list: list[str] = field(default_factory=list)
+    list_roots: bool = False    # `list` with no folder: the source folders themselves
+    to: str = ""
+    depth: int = 1
+
+
+def _unquote(v: str) -> str:
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        v = v[1:-1].strip()
+    return v
+
+
+def _values(rest: str) -> list[str]:
+    rest = re.sub(r"\s+#.*$", "", rest).strip()
+    if not rest:
+        return []
+    if rest.startswith("[") and rest.endswith("]"):
+        return [x for x in (_unquote(p) for p in rest[1:-1].split(",")) if x]
+    return [_unquote(rest)]
+
+
+def parse(text: str) -> Request:
+    """A request's text -> Request. Two ways to write one, mixed freely:
+
+        copy:                  copy D:\\Sam\\x          D:\\Sam\\x          (a path alone is a copy)
+          - D:\\Sam\\x          list D:\\Sam
+        to: december-runs      to december-runs
+
+    Lines starting with # are notes. RequestError for anything else that looks like an instruction (`delete:`,
+    `move ...:`): a request either is understood whole or is not done at all."""
+    req = Request()
+    current = "copy"
+    for n, raw in enumerate(text.lstrip("\ufeff").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("- ") or line == "-":
+            vals = _values(line[1:])
+            if current in ("to", "depth"):
+                raise RequestError(f"line {n}: {current} takes one value, not a list")
+            getattr(req, current).extend(vals)
+            continue
+        m = re.match(r"^([A-Za-z]+)\s*(:|\s)\s*(.*)$", line) or re.match(r"^([A-Za-z]+)\s*(:?)\s*$", line)
+        word = m.group(1).lower() if m else ""
+        if m and word in KEYWORDS:
+            current = word
+            vals = _values(m.group(3) if m.lastindex and m.lastindex >= 3 else "")
+            if word == "to":
+                if len(vals) > 1:
+                    raise RequestError(f"line {n}: to takes one folder name")
+                req.to = vals[0] if vals else ""
+            elif word == "depth":
+                try:
+                    req.depth = int(vals[0]) if vals else 1
+                except ValueError:
+                    raise RequestError(f"line {n}: depth must be a whole number from 1 to {MAX_DEPTH}") from None
+                if not 1 <= req.depth <= MAX_DEPTH:
+                    raise RequestError(f"line {n}: depth must be a whole number from 1 to {MAX_DEPTH}")
+            else:
+                getattr(req, word).extend(vals)
+                if word == "list" and not vals:
+                    req.list_roots = True
+            continue
+        if m and m.group(2) == ":" and not re.match(r"^[A-Za-z]:[\\/]", line):
+            raise RequestError(f"line {n}: {word!r} is not something a request can ask; only copy, list, to and "
+                               "depth are understood (nothing is ever deleted, moved or run)")
+        getattr(req, "copy" if current not in ("copy", "list") else current).append(_unquote(line))
+    if req.list:
+        req.list_roots = False
+    if not (req.copy or req.list or req.list_roots):
+        raise RequestError("the request names nothing to copy or list")
+    return req
+
+
+def safe_subfolder(name: str) -> str:
+    """`to:` (or the request's name) as a folder under ionomos-copies: parts separated by / or \\, none empty, `.`,
+    `..` or with a character Windows refuses. RequestError otherwise."""
+    parts = [p.strip() for p in re.split(r"[\\/]", name.strip()) if p.strip()]
+    if not parts:
+        raise RequestError("to: names no folder")
+    for p in parts:
+        if p in (".", "..") or _BAD_NAME.search(p) or p.endswith(".") or len(p) > 120:
+            raise RequestError(f"to: {name!r} can't be a folder under {names.FETCH_COPIES_DIR} (a part is "
+                               f"{p!r}; letters, digits, spaces, - _ . only, no ..)")
+    return "/".join(parts)
+
+
+def default_subfolder(request_name: str) -> str:
+    stem = request_name
+    for ext in REQUEST_EXTS:
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    stem = re.sub(r"^\d{8}-\d{6}_", "", stem)  # the time stamp the request got in working/
+    stem = _BAD_NAME.sub("_", stem).strip(" .") or "request"
+    return stem[:120]
+
+
+# ------------------------------------------------------------------------------------------- the plan --
+
+
+def _key(p: str | Path) -> str:
+    return os.path.normcase(os.path.realpath(os.fspath(p)))
+
+
+def _within(path: str | Path, root: str | Path) -> bool:
+    a, b = _key(path), _key(root)
+    try:
+        return os.path.commonpath([a, b]) == b
+    except ValueError:  # another drive
+        return False
+
+
+def _expand(path: str) -> list[str]:
+    if "*" in path or "?" in path:
+        pattern = path.replace("[", "[[]")
+        return sorted(glob.glob(pattern, recursive="**" in path))
+    return [path] if os.path.lexists(path) else []
+
+
+@dataclass
+class Item:
+    src: Path
+    dst: Path        # under ionomos-copies
+    size: int
+
+
+@dataclass
+class Plan:
+    items: list[Item] = field(default_factory=list)
+    listings: list[Path] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)   # each one stops the request before anything is copied
+    skipped: list[str] = field(default_factory=list)    # links and the synced folder itself, left out of a folder
+    dest: Path | None = None
+
+    @property
+    def total(self) -> int:
+        return sum(i.size for i in self.items)
+
+
+def _allowed(path: str, roots: list[Path], folder: Path) -> str | None:
+    """Why `path` can't be read for a request, or None."""
+    if not _absolute(path):
+        return f"{path}: not a full path (start with the drive, D:\\...)"
+    if not any(_within(path, r) for r in roots):
+        return (f"{path}: not inside the folders this PC lets requests read ({', '.join(map(str, roots)) or 'none'}; "
+                "fetch.sources on the PC)")
+    if _within(path, folder):
+        return f"{path}: is inside the synced folder itself; nothing there is copied"
+    return None
+
+
+def _walk(top: Path, folder: Path, plan: Plan) -> list[tuple[Path, int]]:
+    """Every file under top, without following links; the synced folder left out."""
+    out: list[tuple[Path, int]] = []
+    fk = _key(folder)
+    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+        keep = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            if os.path.islink(full) or _is_reparse(full):
+                plan.skipped.append(f"{full}: a link, not followed")
+            elif _key(full) == fk or _within(full, folder):
+                plan.skipped.append(f"{full}: the synced folder itself")
+            else:
+                keep.append(d)
+        dirnames[:] = sorted(keep)
+        for f in sorted(filenames):
+            full = os.path.join(dirpath, f)
+            if os.path.islink(full):
+                plan.skipped.append(f"{full}: a link, not followed")
+                continue
+            try:
+                out.append((Path(full), os.stat(full).st_size))
+            except OSError as exc:
+                plan.skipped.append(f"{full}: can't be read ({exc.strerror or exc})")
+            if len(out) > MAX_FILES:
+                return out
+    return out
+
+
+def _is_reparse(path: str) -> bool:
+    try:
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    except OSError:
+        return False
+
+
+def plan(req: Request, request_name: str, folder: Path, roots: list[Path], s: dict) -> Plan:
+    """What the request will copy and list. Every problem is collected; any problem means nothing is copied."""
+    p = Plan()
+    try:
+        sub = safe_subfolder(req.to) if req.to else default_subfolder(request_name)
+    except RequestError as exc:
+        p.problems.append(str(exc))
+        return p
+    p.dest = copies_dir(folder).joinpath(*sub.split("/"))
+    if not roots:
+        p.problems.append("this PC has no folders requests may read (fetch.sources, or paths.users_root)")
+        return p
+    for path in req.copy:
+        why = _allowed(path, roots, folder)
+        if why:
+            p.problems.append(why)
+            continue
+        found = _expand(path)
+        if not found:
+            p.problems.append(f"{path}: not found on this PC")
+            continue
+        for m in found:
+            why = _allowed(m, roots, folder)
+            if why:
+                p.problems.append(why)
+            elif os.path.islink(m):
+                p.skipped.append(f"{m}: a link, not followed")
+            elif os.path.isdir(m):
+                base = Path(m)
+                for f, size in _walk(base, folder, p):
+                    p.items.append(Item(f, p.dest / base.name / f.relative_to(base), size))
+            else:
+                p.items.append(Item(Path(m), p.dest / Path(m).name, os.stat(m).st_size))
+    for path in req.list:
+        why = _allowed(path, roots, folder)
+        if why:
+            p.problems.append(why)
+        elif not os.path.isdir(path):
+            p.problems.append(f"{path}: not a folder on this PC")
+        else:
+            p.listings.append(Path(path))
+    if req.list_roots:
+        p.listings.extend(roots)
+    if len(p.items) > MAX_FILES:
+        p.problems.append(f"more than {MAX_FILES:,} files; ask for fewer folders at a time")
+    seen: dict[str, Path] = {}
+    for it in p.items:  # two sources that would land on one name (a pattern over several folders)
+        k = os.path.normcase(str(it.dst))
+        if k in seen and seen[k] != it.src:
+            p.problems.append(f"{seen[k]} and {it.src} would both be copied to {it.dst.relative_to(p.dest)}; "
+                              "ask for them in two requests with different `to:`")
+        seen[k] = it.src
+    if p.total > s["max_gb"] * 1e9:
+        p.problems.append(f"{_size(p.total)} asked for; one request copies at most {s['max_gb']:g} GB "
+                          "(fetch.max_gb on the PC)")
+    if p.items and not p.problems:
+        free = _free_bytes(folder)
+        if free is not None and free - p.total < s["min_free_gb"] * 1e9:
+            p.problems.append(f"the synced folder's drive has {_size(free)} free; copying {_size(p.total)} would "
+                              f"leave less than {s['min_free_gb']:g} GB (fetch.min_free_gb)")
+    return p
+
+
+def _free_bytes(path: Path) -> int | None:
+    import shutil
+
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def _size(n: float) -> str:
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.1f} TB"
+
+
+# -------------------------------------------------------------------------------------------- copying --
+
+
+@dataclass
+class Outcome:
+    state: str = IN_PROGRESS
+    request: str = ""
+    started: datetime = field(default_factory=datetime.now)
+    ended: datetime | None = None
+    dest: Path | None = None
+    copied: list[tuple[Item, str]] = field(default_factory=list)    # (item, sha256)
+    same: list[Item] = field(default_factory=list)
+    differ: list[Item] = field(default_factory=list)
+    failed: list[tuple[Item, str]] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    listing: list[str] = field(default_factory=list)
+    total: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.state == DONE
+
+
+def _sha256(path: Path) -> str:
+    from ionomos.atlas import _sha256 as sha
+
+    return sha(path)
+
+
+def copy_item(it: Item) -> tuple[str, str]:
+    """('copied', sha) | ('same', '') | ('differ', '') | ('failed', why). Never replaces a file at the destination."""
+    from ionomos.atlas import _copy_verified, _fs
+
+    try:
+        if os.path.lexists(_fs(it.dst)):
+            st = os.stat(_fs(it.dst))
+            if st.st_size == os.stat(_fs(it.src)).st_size and _sha256(it.dst) == _sha256(it.src):
+                return "same", ""
+            return "differ", ""
+        os.makedirs(_fs(it.dst.parent), exist_ok=True)
+        return "copied", _copy_verified(it.src, it.dst)
+    except FileExistsError:
+        return "differ", ""
+    except OSError as exc:
+        return "failed", str(exc)
+
+
+def listing(folder: Path, depth: int, sync_folder: Path) -> list[str]:
+    """What is in a folder, newest first, `depth` levels: a line per entry (date, size or 'folder', name)."""
+    out: list[str] = [f"{folder}"]
+
+    def walk(d: Path, level: int, indent: str) -> None:
+        try:
+            entries = list(os.scandir(d))
+        except OSError as exc:
+            out.append(f"{indent}(can't be read: {exc.strerror or exc})")
+            return
+        rows = []
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            rows.append((st.st_mtime, e, st))
+        for mtime, e, st in sorted(rows, key=lambda r: (-r[0], r[1].name.lower())):
+            if len(out) >= MAX_LIST_LINES:
+                out.append(f"{indent}... (stopped at {MAX_LIST_LINES:,} lines)")
+                return
+            when = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+            is_dir = e.is_dir(follow_symlinks=False)
+            if is_dir and _within(e.path, sync_folder):
+                continue
+            what = "folder" if is_dir else _size(st.st_size)
+            out.append(f"{indent}{when}  {what:>10}  {e.name}{os.sep if is_dir else ''}")
+            if is_dir and level < depth and not _is_reparse(e.path):
+                walk(Path(e.path), level + 1, indent + "    ")
+
+    walk(folder, 1, "  ")
+    return out
+
+
+def result_text(o: Outcome, host: str = "") -> str:
+    host = host or socket.gethostname()
+    L = [f"Ionomos fetch: {o.state}", ""]
+    L.append(f"request:   {o.request}")
+    L.append(f"read:      {o.started:%Y-%m-%d %H:%M:%S} on {host} (Ionomos {__version__})")
+    if o.ended:
+        secs = int((o.ended - o.started).total_seconds())
+        L.append(f"finished:  {o.ended:%Y-%m-%d %H:%M:%S} ({secs // 60} min {secs % 60} s)")
+    if o.dest is not None:
+        L.append(f"copies in: {o.dest}")
+    if o.copied or o.same or o.differ or o.failed or o.total:
+        done_b = sum(i.size for i, _ in o.copied)
+        L.append(f"summary:   {len(o.copied)} copied ({_size(done_b)}), {len(o.same)} already there, "
+                 f"{len(o.differ)} not copied (a different file has the name), {len(o.failed)} failed; "
+                 f"{_size(o.total)} asked for")
+    if o.problems:
+        L += ["", "Nothing was copied, because:"] + [f"  - {p}" for p in o.problems]
+        L += ["", "Fix the request and drop it into ionomos-requests again."]
+
+    def rel(it: Item) -> str:
+        try:
+            return str(it.dst.relative_to(o.dest)) if o.dest else str(it.dst)
+        except ValueError:
+            return str(it.dst)
+
+    if o.failed:
+        L += ["", "FAILED (drop the request again to try these again; what was copied is not copied twice)"]
+        L += [f"  {it.src}  ->  {rel(it)}: {why}" for it, why in o.failed]
+    if o.differ:
+        L += ["", "NOT COPIED: a different file with this name is already there (it was left as it is; ask with "
+                  "another `to:` to get both)"]
+        L += [f"  {it.src}  ->  {rel(it)}" for it in o.differ]
+    if o.copied:
+        L += ["", "copied (SHA-256 checked)"]
+        L += [f"  {it.src}  ->  {rel(it)}  ({_size(it.size)})" for it, _ in o.copied]
+    if o.same:
+        L += ["", "already there, the same file"]
+        L += [f"  {it.src}  ->  {rel(it)}" for it in o.same]
+    if o.skipped:
+        L += ["", "left out"] + [f"  {x}" for x in o.skipped[:200]]
+    if o.listing:
+        L += ["", "listing (newest first)"] + o.listing
+    return "\n".join(L) + "\n"
+
+
+# ------------------------------------------------------------------------------------- the requests --
+
+
+def _stamp(now: datetime | None = None) -> str:
+    return (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+
+
+def is_request(name: str) -> bool:
+    low = name.lower()
+    return (low.endswith(REQUEST_EXTS) and not low.endswith(RESULT_SUFFIX) and not low.startswith((".", "~", "_"))
+            and low not in (names.FETCH_STATUS_FILE.lower(), names.FETCH_HOWTO_FILE.lower()))
+
+
+def ready(path: Path, seen: dict, now: float | None = None) -> bool:
+    """A request is read once it is complete: written STABLE_S ago or more, or seen unchanged that long. A synced
+    folder puts a file in place whole, so the first is the usual case; the second covers a file being typed into
+    the folder on the PC itself."""
+    now = time.time() if now is None else now
+    try:
+        st = path.stat()
+    except OSError:
+        seen.pop(path, None)
+        return False
+    sig = (st.st_size, st.st_mtime_ns)
+    prev = seen.get(path)
+    if prev is None or prev[0] != sig:
+        seen[path] = (sig, now)
+        prev = seen[path]
+    return now - st.st_mtime >= STABLE_S or now - prev[1] >= STABLE_S
+
+
+def _write(path: Path, text: str) -> None:
+    from ionomos.atlas import _write_new_or_same
+
+    _write_new_or_same(path, text.encode("utf-8"))
+
+
+def _move_new(src: Path, dst: Path) -> Path:
+    """Rename that never replaces; a (2), (3) ... name when the target exists."""
+    from ionomos.atlas import _rename_new
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    ext = RESULT_SUFFIX if dst.name.endswith(RESULT_SUFFIX) else os.path.splitext(dst.name)[1]
+    stem = dst.name[: len(dst.name) - len(ext)] if ext else dst.name
+    cand, n = dst, 1
+    while True:
+        try:
+            _rename_new(src, cand)
+            return cand
+        except FileExistsError:
+            n += 1
+            cand = dst.with_name(f"{stem} ({n}){ext}")
+
+
+HOWTO = """\
+Ask the Ionomos PC for files: drop a request into this folder.
+
+A request is a small text file (.txt or .yaml), e.g. copy-raws.txt:
+
+    copy:
+      - D:\\Sam\\20261210_isoDTB_X
+      - D:\\Sam\\QC\\*.raw
+    to: december-runs
+
+or one line per path:
+
+    copy D:\\Sam\\20261210_isoDTB_X
+    D:\\Sam\\QC\\run1.raw
+
+What a request can say
+  copy PATH     a file, a folder (copied whole) or a pattern with * (every match)
+  list PATH     what is in a folder on the PC, newest first, written into the result
+  list          (alone) the folders this PC lets requests read
+  depth N       how many levels a listing goes down (1 to 3; default 1)
+  to NAME       the folder under ionomos-copies the copies go into (default: the request's name)
+
+What happens
+  - Within a minute or so the PC moves the request to ionomos-requests\\working, then to done\\ (or not-done\\)
+    with a .result.txt beside it that says what was copied, what was already there and what failed.
+  - The copies land in ionomos-copies\\<to or the request's name>\\.
+  - Nothing on the PC is changed, moved or deleted: files are only read. Nothing here is overwritten: a file
+    already there with the same content is kept; one with a different content is named in the result and left.
+  - Only folders the PC allows (fetch.sources) can be copied or listed. Nothing in a request is ever run.
+  - A request that fails part way can be dropped again: what was copied is not copied twice.
+  - STATUS.txt says when the PC last looked here. If it is old, Ionomos is not running on the PC.
+"""
+
+
+def status_text(s: dict, roots: list[Path], busy: str = "", last: str = "", host: str = "") -> str:
+    host = host or socket.gethostname()
+    lines = [f"Ionomos on {host} is watching this folder for requests (see {names.FETCH_HOWTO_FILE}).",
+             f"last looked: {datetime.now():%Y-%m-%d %H:%M} (the PC's time; rewritten every "
+             f"{int(STATUS_EVERY_S // 60)} minutes while it runs)",
+             f"Ionomos:     {__version__}",
+             f"may read:    {', '.join(map(str, roots)) or '(nothing: set fetch.sources on the PC)'}",
+             f"limits:      {s['max_gb']:g} GB a request; stops before the drive has less than "
+             f"{s['min_free_gb']:g} GB free",
+             f"now:         {busy or 'waiting for a request'}"]
+    if last:
+        lines.append(f"last:        {last}")
+    return "\n".join(lines) + "\n"
+
+
+def prepare(folder: Path) -> Path:
+    """ionomos-requests\\ and its subfolders, and the how-to (written once, never over an edited one)."""
+    rq = requests_dir(folder)
+    for sub in (names.FETCH_WORKING_DIR, names.FETCH_DONE_DIR, names.FETCH_NOT_DONE_DIR):
+        (rq / sub).mkdir(parents=True, exist_ok=True)
+    copies_dir(folder).mkdir(parents=True, exist_ok=True)
+    howto = rq / names.FETCH_HOWTO_FILE
+    if not howto.exists():
+        _write(howto, HOWTO)
+    return rq
+
+
+def handle(path: Path, cfg, s: dict | None = None, dry_run: bool = False, on_progress=None,
+           stop: threading.Event | None = None) -> Outcome:
+    """Do one request already in working\\ (or, dry_run, anywhere: then nothing is written or moved). Its result is
+    written beside it while it runs; at the end both go to done\\ or not-done\\."""
+    s = s or settings(cfg)
+    folder = Path(s["folder"])
+    roots = sources(cfg, s)
+    o = Outcome(request=path.name)
+    result = path.with_name(path.name + RESULT_SUFFIX)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        req = parse(text)
+        p = plan(req, path.name, folder, roots, s)
+    except RequestError as exc:
+        o.problems = [str(exc)]
+        p = None
+    except OSError as exc:
+        o.problems = [f"the request can't be read ({exc.strerror or exc})"]
+        p = None
+    if p is not None:
+        o.dest, o.problems, o.skipped, o.total = p.dest, list(p.problems), list(p.skipped), p.total
+    if o.problems or dry_run:
+        o.state = NOT_DONE if o.problems else IN_PROGRESS
+        if dry_run:
+            o.copied = [(it, "") for it in (p.items if p else [])]  # what would be copied
+            if p:
+                for d in p.listings:
+                    o.listing += listing(d, req.depth, folder)
+            return o
+        return _finish(path, result, o)
+    last_write = 0.0
+    for d in p.listings:
+        o.listing += listing(d, req.depth, folder)
+    for i, it in enumerate(p.items):
+        if stop is not None and stop.is_set():
+            o.failed += [(x, "Ionomos stopped; the request goes on when it starts again") for x in p.items[i:]]
+            break
+        what, extra = copy_item(it)
+        if what == "copied":
+            o.copied.append((it, extra))
+        elif what == "same":
+            o.same.append(it)
+        elif what == "differ":
+            o.differ.append(it)
+        else:
+            o.failed.append((it, extra))
+            log.warning("fetch %s: %s not copied: %s", path.name, it.src, extra)
+        if on_progress is not None:
+            on_progress(f"{path.name}: {i + 1} of {len(p.items)} files")
+        if time.monotonic() - last_write > PROGRESS_EVERY_S:
+            last_write = time.monotonic()
+            try:
+                _write(result, result_text(o))
+            except OSError:
+                pass
+    if stop is not None and stop.is_set() and o.failed:
+        try:
+            _write(result, result_text(o))
+        except OSError:
+            pass
+        return o  # stays in working\, done again at the next start
+    o.state = DONE if not (o.failed or o.differ) else DONE_WITH_PROBLEMS
+    return _finish(path, result, o)
+
+
+def _finish(path: Path, result: Path, o: Outcome) -> Outcome:
+    o.ended = datetime.now()
+    rq = path.parent.parent if path.parent.name == names.FETCH_WORKING_DIR else path.parent
+    where = rq / (names.FETCH_NOT_DONE_DIR if o.state == NOT_DONE else names.FETCH_DONE_DIR)
+    _write(result, result_text(o))
+    moved = _move_new(path, where / path.name)
+    _move_new(result, where / (moved.name + RESULT_SUFFIX))
+    log.info("fetch %s: %s (%d copied, %d already there, %d differ, %d failed)", path.name, o.state,
+             len(o.copied), len(o.same), len(o.differ), len(o.failed))
+    return o
+
+
+def claim(path: Path, now: datetime | None = None) -> Path | None:
+    """Move a request from ionomos-requests\\ into working\\ under a time-stamped name; None if another process took
+    it first (the move is the claim)."""
+    dst = path.parent / names.FETCH_WORKING_DIR / f"{_stamp(now)}_{path.name}"
+    try:
+        return _move_new(path, dst)
+    except FileNotFoundError:
+        return None
+
+
+def pending(folder: Path) -> list[Path]:
+    rq = requests_dir(folder)
+    try:
+        return sorted((p for p in rq.iterdir() if p.is_file() and is_request(p.name)), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+
+
+def unfinished(folder: Path) -> list[Path]:
+    """Requests left in working\\ by an Ionomos that stopped part way."""
+    wd = requests_dir(folder) / names.FETCH_WORKING_DIR
+    try:
+        return sorted(p for p in wd.iterdir() if p.is_file() and is_request(p.name))
+    except OSError:
+        return []
+
+
+class FetchLoop:
+    """The watcher's fetch thread (cli.cmd_run): every fetch.poll_seconds, each complete request in the synced
+    folder is done, one at a time. Its own thread, so a big copy never holds up a search. Reads the config through
+    `get_cfg` (LiveConfig.get), so turning fetch on or off counts without a restart."""
+
+    def __init__(self, get_cfg, heartbeat=None):
+        self.get_cfg = get_cfg
+        self.heartbeat = heartbeat
+        self._stop = threading.Event()
+        self._seen: dict[Path, tuple] = {}
+        self._resumed = False
+        self._status_at = float("-inf")  # the first pass writes STATUS.txt whatever the uptime
+        self._last = ""
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _beat(self, what: str, force: bool = False) -> None:
+        if self.heartbeat is not None:
+            self.heartbeat.beat("fetch", what, force=force)
+
+    def _status(self, s: dict, roots: list[Path], busy: str = "", force: bool = False) -> None:
+        if not force and time.monotonic() - self._status_at < STATUS_EVERY_S:
+            return
+        self._status_at = time.monotonic()
+        try:
+            _write(requests_dir(Path(s["folder"])) / names.FETCH_STATUS_FILE,
+                   status_text(s, roots, busy=busy, last=self._last))
+        except OSError as exc:
+            log.warning("fetch: can't write %s: %s", names.FETCH_STATUS_FILE, exc)
+
+    def run_once(self) -> list[Outcome]:
+        cfg = self.get_cfg()
+        s = settings(cfg)
+        if not (s["enabled"] and s["folder"]):
+            return []
+        folder = Path(s["folder"])
+        if not folder.is_dir():
+            log.warning("fetch: the folder %s isn't there (fetch.folder); nothing read", folder)
+            return []
+        roots = sources(cfg, s)
+        prepare(folder)
+        todo: list[Path] = []
+        if not self._resumed:
+            self._resumed = True
+            todo += unfinished(folder)
+        for p in pending(folder):
+            if ready(p, self._seen):
+                got = claim(p)
+                self._seen.pop(p, None)
+                if got is not None:
+                    todo.append(got)
+        out: list[Outcome] = []
+        for w in todo:
+            if self._stop.is_set():
+                break
+            self._beat(f"busy: {w.name}", force=True)
+            self._status(s, roots, busy=f"copying for {w.name}", force=True)
+            o = handle(w, cfg, s, on_progress=lambda m: self._beat(f"busy: {m}"), stop=self._stop)
+            self._last = f"{w.name}: {o.state} ({datetime.now():%Y-%m-%d %H:%M})"
+            out.append(o)
+        self._status(s, roots, force=bool(out))
+        return out
+
+    def run_forever(self) -> None:
+        log.info("fetch thread started")
+        while not self._stop.is_set():
+            try:
+                self.run_once()
+            except Exception:  # noqa: BLE001 - the loop must survive anything
+                log.exception("fetch pass failed; trying again later")
+            self._beat("ok")
+            s = settings(self.get_cfg())
+            self._stop.wait(s["poll_seconds"])
+        log.info("fetch thread stopped")
+
+
+# ------------------------------------------------------------------------------------------------ CLI --
+
+
+@dataclass
+class Finding:
+    ok: bool
+    what: str
+    fix: str = ""
+
+
+def check(cfg, write_probe: bool = True) -> list[Finding]:
+    s = settings(cfg)
+    out: list[Finding] = []
+    if not s["enabled"]:
+        return [Finding(True, "fetch is off (fetch.enabled: false); nothing is read from a synced folder")]
+    if not s["folder"]:
+        return [Finding(False, "fetch is on but has no folder", "set fetch.folder to your synced folder")]
+    folder = Path(s["folder"])
+    if not folder.is_dir():
+        return [Finding(False, f"the synced folder {folder} isn't there",
+                        "is the Dropbox (or OneDrive) app signed in and syncing on this PC? Is the path right?")]
+    out.append(Finding(True, f"synced folder: {folder}"))
+    if write_probe:
+        probe = folder / f".ionomos-fetch-probe-{os.getpid()}"
+        try:
+            probe.write_bytes(b"ok")
+            probe.unlink()
+            out.append(Finding(True, "it can be written"))
+        except OSError as exc:
+            out.append(Finding(False, f"it can't be written ({exc.strerror or exc})",
+                               "give this Windows account write access to it"))
+    out.append(Finding(True, f"requests are read from {requests_dir(folder)}; copies go to {copies_dir(folder)}"))
+    roots = sources(cfg, s)
+    if not roots:
+        out.append(Finding(False, "no folder may be read", "set fetch.sources (or paths.users_root)"))
+    for r in roots:
+        if r.is_dir():
+            out.append(Finding(True, f"may read: {r}"))
+        else:
+            out.append(Finding(False, f"may read {r}, but it isn't there", "fix fetch.sources"))
+        if _within(folder, r):
+            out.append(Finding(True, f"  (the synced folder is inside {r}; it is left out of every copy)"))
+    free = _free_bytes(folder)
+    if free is not None:
+        low = free < s["min_free_gb"] * 1e9
+        out.append(Finding(not low, f"free on the synced folder's drive: {_size(free)}",
+                           f"nothing is copied while less than {s['min_free_gb']:g} GB is free (fetch.min_free_gb)"))
+    return out
+
+
+def run_cli(args) -> int:
+    import sys
+
+    from ionomos import cli
+
+    cfg = cli._load(args, check_paths=False)
+    s = settings(cfg)
+    if args.fetch_cmd == "check":
+        found = check(cfg, write_probe=not args.no_write)
+        for f in found:
+            print(f"{'✓' if f.ok else '✗'} {f.what}" + (f"\n    ↳ {f.fix}" if f.fix and not f.ok else ""))
+        return 0 if all(f.ok for f in found) else 1
+    if args.fetch_cmd == "try":
+        path = Path(args.request)
+        if not path.is_file():
+            print(f"no file {path}", file=sys.stderr)
+            return 2
+        if not s["folder"]:
+            print("fetch.folder isn't set; it is where copies would go", file=sys.stderr)
+            return 2
+        o = handle(path, cfg, s, dry_run=True)
+        if o.problems:
+            print(result_text(o), end="")
+            return 1
+        print(f"would copy {len(o.copied)} file(s), {_size(o.total)}, into {o.dest}")
+        for it, _ in o.copied[:50]:
+            print(f"  {it.src}  ->  {it.dst.relative_to(o.dest) if o.dest else it.dst}")
+        if len(o.copied) > 50:
+            print(f"  ... and {len(o.copied) - 50} more")
+        for line in o.listing:
+            print(line)
+        for x in o.skipped[:20]:
+            print(f"  left out: {x}")
+        return 0
+    # once
+    if not (s["enabled"] and s["folder"]):
+        print("fetch is off or has no folder (fetch.enabled, fetch.folder); nothing was done", file=sys.stderr)
+        return 2
+    folder = Path(s["folder"])
+    if not folder.is_dir():
+        print(f"the synced folder {folder} isn't there; nothing was done", file=sys.stderr)
+        return 2
+    prepare(folder)
+    outs = []
+    waiting = []
+    for p in pending(folder):
+        if not ready(p, {}):
+            waiting.append(p.name)
+            continue
+        got = claim(p)
+        if got is not None:
+            outs.append(handle(got, cfg, s, on_progress=(lambda m: print(f"  {m}", end="\r")) if args.verbose else None))
+    for o in outs:
+        print(f"{o.request}: {o.state} ({len(o.copied)} copied, {len(o.same)} already there, {len(o.differ)} differ, "
+              f"{len(o.failed)} failed)")
+    for w in waiting:
+        print(f"{w}: arrived just now; it is read in a few seconds")
+    if not outs and not waiting:
+        print(f"no requests in {requests_dir(folder)}")
+    return 0 if all(o.ok for o in outs) else 1
+
+
+def add_parser(sub):
+    """`ionomos fetch check | try FILE | once` (D136); exit codes as cli.py's table."""
+    import argparse
+
+    p = sub.add_parser("fetch", help="copy files from this PC into a synced folder (Dropbox ...) when a request "
+                                     "file asks (docs/FETCH.md)",
+                       description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="fetch_cmd", required=True)
+    ck = s.add_parser("check", help="the synced folder set, there and writable, the folders requests may read "
+                                    "(exit 0 all good or off, 1 a problem)")
+    ck.add_argument("--no-write", action="store_true",
+                    help="don't make and remove a small test file in the synced folder")
+    tr = s.add_parser("try", help="read a request file and say what it would copy and list; copies, moves and "
+                                  "writes nothing (exit 0 it would be done, 1 it would not, 2 no such file)")
+    tr.add_argument("request", help="the request file (.txt or .yaml)")
+    s.add_parser("once", help="do the requests waiting in the synced folder now, as the watcher does (exit 0 all "
+                              "done, 1 one was not done or had problems, 2 fetch is off or has no folder)")
+    p.set_defaults(fn=run_cli)
+    return p

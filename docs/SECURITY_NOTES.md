@@ -15,7 +15,20 @@ round-4 security audit (2026-10-15); keep it in step with the code.
 | The search engines' output | console logs, result tables, sample names | no: text, never instructions |
 | Someone who sends a bundle to the maintainer | every byte of the zip, including `BUNDLE.json` | **no** |
 | The local model behind the assistant | its replies and tool calls | no: it only proposes |
+| Whoever can write into `fetch.folder\ionomos-requests` (a synced folder, D136) | the text of a request: paths, patterns, a folder name | **no** |
 | GitHub / UniProt, over HTTPS | release metadata, FASTA, stock workflows | the TLS certificate is the trust anchor |
+
+## Fetch requests (`fetch.py`, D136)
+
+A request arrives through a synced folder, so whoever can write there writes it. **Protected:** nothing in a
+request is run (it is parsed for `copy`, `list`, `to`, `depth` and refused whole on anything else); nothing on the
+PC is changed (sources are only read); only paths inside `fetch.sources` (or `paths.users_root`) after `realpath`
+are read, so `..`, links and junctions can't lead out, and links inside a copied folder are not followed; `to:` is
+a folder name under `ionomos-copies`, checked part by part (no `..`, no drive, no character Windows refuses);
+nothing at the destination is overwritten; `max_gb` and `min_free_gb` bound one request. **Not protected:** anyone
+who can write into the requests folder can have anything in the sources copied into that synced folder, and read
+the listing of any source folder; that is the feature. Keep the folder to the people who may see the data and the
+sources to what should be reachable. Tests: `tests/test_fetch.py`.
 
 ## The troubleshooting bundle, made on the lab's PC (`bundle.py`, D63)
 

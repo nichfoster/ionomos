@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Fetch: ask the PC for files from anywhere** (D136, docs/FETCH.md). With `fetch:` on, the watcher reads requests
+  dropped into `ionomos-requests` inside a person's synced folder (`fetch.folder`: Dropbox, OneDrive) and copies what
+  they name, from the folders `fetch.sources` allows (default `paths.users_root`), into `ionomos-copies\<to:>` in the
+  same folder, through `.partial` and SHA-256 checked; each request ends in `done\` or `not-done\` with a
+  `.result.txt` (copied, already there, a different file already there and left, failed; a listing when asked), and
+  `STATUS.txt` says when the PC last looked. A request can say `copy`, `list`, `to` and `depth`, in a YAML-like or a
+  one-line form; anything else, a path outside the sources, more than `fetch.max_gb` or too little room
+  (`fetch.min_free_gb`) and nothing is copied. Nothing is run, nothing on the PC changed, nothing at the destination
+  overwritten; a request left part way is finished at the next start, and dropping one again copies only what is
+  missing. `ionomos fetch check | try REQUEST | once`. Its own thread (`fetch`) in `ionomos run`; off by default.
+  The atlas drive sweep never searches the synced folder.
+
 ### Changed
 
 - **The example data in code names nobody either** (D134 addendum): the testbed's users are `ABC`,

@@ -83,6 +83,11 @@ Command line.
                                                    one now, where each stands, the folder and the lookup checked;
                                                    sweep: the runs on this PC's drives Ionomos did not search, with
                                                    their decoys and sample design (docs/ATLAS.md, D120-D128)
+    ionomos fetch    check [--no-write] | try REQUEST | once
+                                                   copy files from this PC into a synced folder (Dropbox, OneDrive)
+                                                   when a request file dropped there asks: the folder checked, a
+                                                   request read without copying, the waiting requests done now
+                                                   (docs/FETCH.md, D136)
 
 --config defaults to $IONOMOS_CONFIG, then the path last saved by the app (LabWatch-era paths too),
 then ./config.yaml (next to the exe when frozen).
@@ -349,6 +354,11 @@ def cmd_run(args) -> int:
     # every atlas.sweep_hours, never while a search runs
     sweep_loop = SweepLoop(live.get, heartbeat=hb)
     supervised("atlas-sweep", sweep_loop.run_forever)
+    from ionomos.fetch import FetchLoop
+
+    # copies asked for by a request file in a synced folder (fetch.py, D136): its own thread, idle while fetch: is off
+    fetch_loop = FetchLoop(live.get, heartbeat=hb)
+    supervised("fetch", fetch_loop.run_forever)
     resolver = None
     root = None
     if cfg.gui_enabled and not args.no_gui:
@@ -383,6 +393,7 @@ def cmd_run(args) -> int:
         w.stop()
         atlas_loop.stop()
         sweep_loop.stop()
+        fetch_loop.stop()
         if worker is not None:
             worker.stop()
         if root is not None:
@@ -1700,6 +1711,9 @@ def build_parser() -> argparse.ArgumentParser:
     from ionomos import atlas
 
     atlas.add_parser(sub)  # `ionomos atlas send | status | check` (D123); sets its own fn (atlas.run_cli)
+    from ionomos import fetch
+
+    fetch.add_parser(sub)  # `ionomos fetch check | try | once` (D136); sets its own fn (fetch.run_cli)
     return ap
 
 

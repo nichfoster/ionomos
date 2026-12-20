@@ -154,6 +154,7 @@ class Config:
     config_python: str = ""  # FragPipe's --config-python (the Python folder); "" = what FragPipe remembers (D59)
     library: dict = field(default_factory=dict)  # where `ionomos library scan` looks (library.py, D89); {} = defaults
     atlas: dict = field(default_factory=dict)  # the hand-off to the lab's cysteine atlas (atlas.py, D120); {} = off
+    fetch: dict = field(default_factory=dict)  # copies asked for from a synced folder (fetch.py, D136); {} = off
 
     @property
     def method_aliases(self) -> dict[str, list[str]]:
@@ -311,7 +312,7 @@ def load(path: str | Path, check_paths: bool = True) -> Config:
 
 # the sections of config.yaml, for finding the key a message is about (_key_in)
 _SECTIONS = ("paths", "watcher", "fragpipe", "gui", "naming", "analysis", "qc_trend", "notify", "library", "assistant",
-             "atlas", "users", "methods")
+             "atlas", "fetch", "users", "methods")
 _KEY_RE = re.compile(r"(?<![\w.])(" + "|".join(_SECTIONS) + r")((?:\.[^\s.:'\",()\[\]{}]+)*)")
 
 
@@ -492,6 +493,7 @@ def _load(path: str | Path, check_paths: bool = True) -> Config:
         assistant=_assistant(raw.get("assistant")),
         library=_library(raw.get("library")),
         atlas=_atlas(raw.get("atlas"), methods, file_rules),
+        fetch=_fetch(raw.get("fetch")),
         user_ignore=tuple(str(x) for x in (users.get("ignore") if users.get("ignore") is not None else DEFAULT_USER_IGNORE)),
     )
 
@@ -508,7 +510,7 @@ def _load(path: str | Path, check_paths: bool = True) -> Config:
 
 # keys a section reads beyond those configio.defaults() writes (none today; test_config checks the two agree)
 _SECTION_EXTRA: dict[str, set[str]] = {}
-_CHECKED_SECTIONS = ("paths", "watcher", "fragpipe", "gui", "users", "qc_trend", "library", "atlas")  # notify checks its own
+_CHECKED_SECTIONS = ("paths", "watcher", "fragpipe", "gui", "users", "qc_trend", "library", "atlas", "fetch")  # notify checks its own
 
 
 def unknown_settings(raw: dict) -> list[str]:
@@ -666,6 +668,16 @@ def _atlas(raw, methods: dict[str, MethodConfig], file_rules: dict[str, FileRule
                               f"only FragPipe {' and '.join(KINDS)} methods go to the cysteine atlas",
                               key="atlas.methods")
     return out
+
+
+def _fetch(raw) -> dict:
+    """fetch: section (copies asked for from a synced folder, D136), validated by the module that uses it."""
+    from ionomos.fetch import FetchError, settings_from
+
+    try:
+        return settings_from(raw)
+    except FetchError as exc:
+        raise ConfigError(f"fetch.{exc}" if not str(exc).startswith("must") else f"fetch: {exc}") from None
 
 
 def _read_learned(path: Path, strict: bool = False) -> dict[str, list[str]]:
