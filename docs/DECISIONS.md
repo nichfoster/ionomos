@@ -5539,3 +5539,20 @@ and copied when dropped again; a request deleted from `working\` cancelled; the 
 conflicted copies, and a request arriving while the folder is still syncing); the app has no Fetch panel yet
 (`config.yaml` and `ionomos fetch check`).
 
+
+### D137 — CysARC protein links in interactive reports
+
+The report offers a link by accession and opens it on point or results-row activation only when
+the reader enables that option. The checkbox is local to the page and stays out of saved views.
+No request is needed to draw the report. The browser opens the public CysARC protein route in
+a separate tab without a referrer. The atlas decides coverage and handles isoforms.
+
+Use the processed feature index and require a single complete UniProt ID. Search keys include
+labels and split protein groups, so they cannot identify the protein safely. Preserve explicit
+protein columns for gene-level TMT and check additional source IDs for conflicts. Suppress the
+demo's invented IDs. A link makes no assertion about detection or site numbering. The D124
+local lookup and exports are unchanged.
+
+For a browser check, set `CYSARC_PACK` to an unpacked CysARC site and run
+`pytest tests/test_cysarc_browser.py` from `ionomos/` with Playwright available.
+`CHROMIUM_PATH` can select an existing executable. The test intercepts all web requests.

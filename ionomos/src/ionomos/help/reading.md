@@ -222,6 +222,11 @@ Click a point or a row to see one feature:
 - **Copy values** (paste into Excel) and look-up links to UniProt, STRING and
   GeneCards (these open the web).
 
+**CysARC** links one UniProt accession to its protein in a new tab.
+Tick **Open CysARC** for direct lookup from volcano or MA points and
+results rows (Enter or Space). Shift still pins. For overlapping points,
+choose a row. Groups and missing IDs have no link. If offline, retry later.
+
 ## The results table {#report.table}
 
 One row per feature, sorted by p. Click a column header to sort. **Significant

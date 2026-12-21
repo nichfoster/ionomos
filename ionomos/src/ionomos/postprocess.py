@@ -61,6 +61,7 @@ def prepare(dest: Path, cfg, method: str | None = None, extra: dict | None = Non
     filed = ((record.get("plan") or {}).get("folder") or {}).get("method")  # the lab's key for this experiment
     method = method or filed
     overrides = ((record.get("plan") or {}).get("overrides") or {}).get("analysis") or {}
+    simulated = False
     yaml_problem = ""
     retired_said: list[str] = []
     try:  # an experiment.yaml edited after intake (e.g. new comparisons) wins
@@ -71,6 +72,9 @@ def prepare(dest: Path, cfg, method: str | None = None, extra: dict | None = Non
         except OverridesError as exc:  # e.g. a replicate outside 1-999 written by 0.5.1 (D85): say so, don't hide it
             yaml_problem = str(exc)
             raise
+        from ionomos.demo import SIMULATED_NOTE
+
+        simulated = current.notes == SIMULATED_NOTE
         overrides = current.analysis or overrides
         retired_said = current.warnings  # a key of experiment.yaml renamed or taken away (retired.py, D133)
         tmt = current.tmt or ((record.get("plan") or {}).get("overrides") or {}).get("tmt") or {}
@@ -138,8 +142,11 @@ def prepare(dest: Path, cfg, method: str | None = None, extra: dict | None = Non
             lines = fpfolder.manifest_lines(output.runs)
             if lines:  # FragPipe's own manifest names the samples, as Ionomos' does for its searches
                 plan["manifest"] = lines
+    context = context_for(dest, record, label or "?")
+    if simulated:
+        context["simulated"] = True
     return {"dest": dest, "method": reads, "lab": lab, "overrides": {**overrides, **(extra or {})},
-            "record": record, "context": context_for(dest, record, label or "?"), "mod_mass": mod_mass,
+            "record": record, "context": context, "mod_mass": mod_mass,
             "workdir": workdir, "notes": notes}
 
 

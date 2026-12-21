@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overwritten; a request left part way is finished at the next start, and dropping one again copies only what is
   missing. `ionomos fetch check | try REQUEST | once`. Its own thread (`fetch`) in `ionomos run`; off by default.
   The atlas drive sweep never searches the synced folder.
+- The protein panel links a single UniProt accession to CysARC. An optional checkbox opens
+  the protein directly from volcano or MA points and results rows (D137).
 
 ### Changed
 

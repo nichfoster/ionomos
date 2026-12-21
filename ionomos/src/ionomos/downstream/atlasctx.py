@@ -219,6 +219,28 @@ def read_lookup(folder: Path | None) -> tuple[Lookup | None, str]:
 # ------------------------------------------------------------------------------------------------- the join --
 
 
+def protein_accession(identifier: str) -> str | None:
+    """One complete protein or site ID for CysARC. Never mine a label, description or group for a match.
+
+    Keep an isoform suffix for the protein router. This does not establish a canonical site match (D124).
+    """
+    raw = (identifier or "").strip()
+    if not raw.isascii():
+        return None
+    raw = raw.upper()
+    site = re.search(r"[|_]([A-Z][1-9][0-9]*)$", raw)
+    if site:
+        if _ACCESSION.fullmatch(site[1]):  # P04406|P60709 could be two proteins
+            return None
+        raw = raw[:site.start()]
+    entry = re.fullmatch(r"(?:SP|TR)\|([^|]+)\|[A-Z0-9]+_[A-Z0-9]+", raw)
+    acc = entry[1] if entry else raw
+    base, sep, iso = acc.partition("-")
+    if not _ACCESSION.fullmatch(base) or (sep and not re.fullmatch(r"[1-9][0-9]{0,2}", iso)):
+        return None
+    return acc
+
+
 def canonical(feature_id: str) -> tuple[str | None, int | None, bool]:
     """(canonical UniProt accession or None, site position or None, human by its entry name) of a cysteine site
     id as the isoDTB table names it: 'sp|P04406|G3P_HUMAN|C152' -> ('P04406', 152, True). An isoform, a

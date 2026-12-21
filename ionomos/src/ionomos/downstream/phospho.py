@@ -211,7 +211,8 @@ def _load_lfq(path: Path, settings) -> QuantMatrix:
                 if row[j] is not None and (p is None or p < thr - 1e-12):
                     row[j] = None
                     dropped_values += 1
-        feats.append(Feature(fid, label, r.get("Protein Description", "") or ""))
+        feats.append(Feature(fid, label, r.get("Protein Description", "") or "",
+                             protein_id=r.get("Protein ID") or None))
         vals.append(row)
         residues[residue or "?"] = residues.get(residue or "?", 0) + 1
     info = {"table": path.name, "kind": "lfq", "source": KINDS["lfq"],
@@ -247,7 +248,7 @@ def _load_tmt(path: Path, settings, workdir: Path, record) -> QuantMatrix:
     feats, residues = [], {}
     for f, r in zip(m.features, rows, strict=True):
         fid, label, residue, _pos = _site_of(r.get("Index", ""), r.get("ProteinID", ""), r.get("Gene", ""))
-        feats.append(Feature(fid, label, "", f.peptides))
+        feats.append(Feature(fid, label, "", f.peptides, protein_id=f.protein_id))
         residues[residue or "?"] = residues.get(residue or "?", 0) + 1
     m.features = feats
     m.level = "site"
@@ -308,7 +309,8 @@ def _load_diann(path: Path, settings, sample_map: dict | None) -> QuantMatrix:
         pos = (r.get("Site") or "").strip()
         gene = (r.get("Gene.Names") or r.get("Genes") or "").split(";")[0]
         fid, label, residue, _p = _site_of(f"{acc}_{residue}{pos}", "", gene)
-        feats.append(Feature(fid, label, ""))
+        # The plotted site uses the first entry. Keep the complete protein group for link validation.
+        feats.append(Feature(fid, label, "", protein_id=r.get("Protein") or ""))
         vals.append([quant._log2(num(r.get(h))) for h in runs])
         residues[residue or "?"] = residues.get(residue or "?", 0) + 1
     level = 0.99 if "99" in path.stem.rsplit("_", 1)[-1] else 0.9

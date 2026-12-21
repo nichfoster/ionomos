@@ -78,6 +78,22 @@ def _level_word(m: QuantMatrix | None) -> tuple[str, str]:
     return f"{lvl.capitalize()}s", lvl
 
 
+def _protein_links(pm: QuantMatrix) -> list[str | None]:
+    """Use the final matrix order, the same indices the volcano and results rows use."""
+    from ionomos.downstream.atlasctx import protein_accession
+
+    links = []
+    for f in pm.features:
+        if pm.level == "gene":  # TMT gene table: Index is the gene, ProteinID is the protein
+            acc = protein_accession(f.protein_id or "")
+        else:
+            acc = protein_accession(f.id) if pm.level in ("protein", "site") else None
+            if f.protein_id is not None and protein_accession(f.protein_id) != acc:
+                acc = None
+        links.append(acc)
+    return links
+
+
 def payload(ctx: dict, m: QuantMatrix | None, p: fpa.Processed | None, diffs: list[DiffResult], notes: list[str],
             files: list[str], s: Settings, qcd: dict, enrichment: list[dict], ranked: list[dict] | None = None,
             insight: dict | None = None, dose: dict | None = None, cys: dict | None = None,
@@ -118,6 +134,8 @@ def payload(ctx: dict, m: QuantMatrix | None, p: fpa.Processed | None, diffs: li
         return d
     d["f"] = {"id": [f.id for f in pm.features], "label": [f.label for f in pm.features],
               "desc": [f.description for f in pm.features]}
+    if not ctx.get("simulated"):
+        d["f"]["cysarc"] = _protein_links(pm)
     if any(f.peptides is not None for f in pm.features):
         d["f"]["pep"] = [f.peptides for f in pm.features]
         d["evidence"] = pm.meta.get("evidence") or "peptides"
@@ -830,9 +848,12 @@ def render(ctx: dict, m: QuantMatrix | None, p: fpa.Processed | None, diffs: lis
              "<div class='muted' id='viewnote'></div>"
              "<div class='muted' id='searchinfo'></div>"
              "<div class='muted' id='cutnote'></div>"
+             "<div hidden id='cysarc-option'><label class='ctl'><input type='checkbox' autocomplete='off' id='cysarc-open'> "
+             "Open CysARC in a new tab on point or results row selection (web)</label></div>"
              "<div class='split'><div><div class='card chart' id='volcano'></div><div id='vcount' class='meta'></div>"
              "<div class='legend' id='glegend'></div><div class='chips' id='pins'></div></div>"
-             "<div class='card detail' id='detail'></div></div>"
+             "<div class='card detail'><div id='cysarc-status' role='status' class='desc'></div>"
+             "<div id='detail'></div></div></div>"
              "<div class='row tablebar'>"
              "<label class='ctl'><input type='checkbox' id='sigonly' checked> significant only</label>"
              + ("<span class='seg'><button id='rsites' class='on'>Sites</button><button id='rprot'>Proteins</button></span>"
