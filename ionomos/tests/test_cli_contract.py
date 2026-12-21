@@ -130,6 +130,7 @@ CASES = {
     "fasta": ("own", "network (UniProt): test_fastasource.py; every fasta command works without a config"),
     "tmt": ("free", ["suggest", "--tag", "TMT-10", "--conditions", "A,B", "--replicates", "2"]),
     "atlas": ("config", ["status"]),
+    "fetch": ("config", ["check"]),
 }
 
 
@@ -199,6 +200,8 @@ def test_a_command_that_needs_no_config_does_not_care_if_it_is_broken(cmd, broke
     (["atlas", "status"], 0),
     (["atlas", "check"], 0),  # off: nothing is wrong
     (["atlas", "send", "1"], 1),  # no ledger yet: no job 1
+    (["fetch", "check"], 0),  # off: nothing is wrong
+    (["fetch", "once"], 2),  # off: nothing done
 ])
 def test_exit_codes_on_a_working_lab(lab, argv, code, capsys, monkeypatch):
     monkeypatch.setenv("APPDATA", str(lab["root"] / "appdata"))

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Fetch: ask the PC for files from anywhere** (D136, docs/FETCH.md). With `fetch:` on, the watcher reads requests
+  dropped into `ionomos-requests` inside a person's synced folder (`fetch.folder`: Dropbox, OneDrive) and copies what
+  they name, from the folders `fetch.sources` allows (default `paths.users_root`), into `ionomos-copies\<to:>` in the
+  same folder, through `.partial` and SHA-256 checked; each request ends in `done\` or `not-done\` with a
+  `.result.txt` (copied, already there, a different file already there and left, failed; a listing when asked), and
+  `STATUS.txt` says when the PC last looked. A request can say `copy`, `list`, `find`, `to`, `depth`, `only`,
+  `skip` and `since`, in a YAML-like or a one-line form: `find` looks for files and folders by name across the
+  sources; `only` / `skip` / `since` narrow a folder or pattern (`only *.raw`, `skip fragpipe`, `since 3 days`). A
+  file changed in the last two minutes (still being acquired) is reported as not yet rather than copied; deleting a
+  request from `working\` cancels it; `SHA256SUMS_<request>.txt` beside the copies checks them with
+  `shasum -a 256 -c`. Anything else, a path outside the sources, more than `fetch.max_gb` or too little room
+  (`fetch.min_free_gb`) and nothing is copied. Nothing is run, nothing on the PC changed, nothing at the destination
+  overwritten; a request left part way is finished at the next start, and dropping one again copies only what is
+  missing. `ionomos fetch check | try REQUEST | once`. Its own thread (`fetch`) in `ionomos run`; off by default.
+  The atlas drive sweep never searches the synced folder. A request that can't be finished (a file held open by the
+  sync app, the drive gone) is tried again by itself and named in `STATUS.txt` without holding up the others.
+- The protein panel links a single UniProt accession to CysARC. An optional checkbox opens
+  the protein directly from volcano or MA points and results rows (D137).
+
+### Fixed
+
+- **Long comparison names in the report**: they no longer widen the page past a phone's screen, nor push the adjusted p
+  out of the feature panel's card on a desktop.
+
 ### Changed
 
 - **The example data in code names nobody either** (D134 addendum): the testbed's users are `ABC`,

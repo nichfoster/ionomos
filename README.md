@@ -138,6 +138,14 @@ plain words, and a test fails when one is missing (D46).
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the components, the job
 state machine and the on-disk layout.
 
+**Away from the PC**, the watcher can also copy files to you: drop a small
+request file (`copy D:\<user>\<experiment>`) into your own synced folder
+(Dropbox, OneDrive) and it copies what you named, from the folders you allowed,
+into that folder, with a result saying what was copied. A request can also
+`find` a run by name, or narrow a copy (`only *.raw`, `since 7 days`). Nothing in a request is
+run, nothing on the PC is changed, nothing is overwritten (`ionomos fetch`,
+[docs/FETCH.md](docs/FETCH.md), D136).
+
 ## Checked against its references
 
 | Part | Reference | How close |
@@ -194,7 +202,7 @@ says them in plain words. The threat model per component is in
 - **The instrument PC**: `setup` (the app; also what a bare `ionomos` opens), `init`, `check`, `doctor`, `preflight`, `run`,
   `stop`, `status`, `attention`, `dry-run`, `names test`, `retry`, `cancel`, `pause`, `resume`,
   `repair-ledger`, `qc-trend`, `library`, `fasta`, `tmt`, `notify-test`, `diagnose`, `bundle`, `ask`,
-  `ask-eval`, `update`, `atlas`.
+  `ask-eval`, `update`, `atlas`, `fetch`.
 - **Testing**: `testbed` (a fake lab with a fake FragPipe; docs/TESTING.md).
 
 ## Layout
@@ -232,6 +240,7 @@ says them in plain words. The threat model per component is in
 | [QC_TREND.md](docs/QC_TREND.md) | Instrument QC: how runs of a QC standard are recognised, measured, judged (Levey-Jennings, Westgard rules) and shown in `logs/qc_trend.html` |
 | [ASSISTANT.md](docs/ASSISTANT.md) | The local assistant (`ionomos ask`): what it reads, how answers are checked against their sources, how to set it up, and what is and is not tested yet |
 | [ATLAS.md](docs/ATLAS.md) | The hand-off of finished searches to a lab's cysteine atlas (`ionomos atlas`): the contract both sides implement, what is copied and how, the states a hand-off goes through, the drive sweep, and the atlas's site lookup in the report |
+| [FETCH.md](docs/FETCH.md) | Fetch (`ionomos fetch`): ask the instrument PC for files from anywhere by dropping a request into your synced folder; what a request can say, what comes back, what it never does |
 | [PROTEOMICS_PC.md](docs/PROTEOMICS_PC.md) | The instrument-side PC Ionomos was built for: the facts that shaped the design, and running with no internet |
 | [FIRST_REAL_RUN.md](docs/FIRST_REAL_RUN.md) | The checklist for the first real FragPipe runs on a PC: `ionomos preflight`, a small search, what to keep |
 | [REAL_RUNS.md](docs/REAL_RUNS.md) | What has actually run on the first lab's PC (searches, analyses, a FragPipe-Analyst comparison), what went wrong, and what each problem became |

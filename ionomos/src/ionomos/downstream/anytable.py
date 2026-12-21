@@ -211,10 +211,11 @@ def read_table(path: str | Path, notes: list[str] | None = None) -> tuple[list[s
 
 # -------------------------------------------------------------- recognising --
 
-_ID_NAMES = ["protein.group", "protein group", "protein id", "protein ids", "majority protein ids", "pg.proteingroups",
-             "pg.proteinaccessions", "protein accession", "accession", "accessions", "uniprot", "uniprot id",
-             "protein", "proteins", "id", "gene", "genes", "gene names", "gene name", "pg.genes", "gene symbol",
-             "symbol", "name", "site", "peptide", "sequence"]
+_PROTEIN_IDS = ["protein.group", "protein group", "protein id", "protein ids", "majority protein ids", "pg.proteingroups",
+                "pg.proteinaccessions", "protein accession", "accession", "accessions", "uniprot", "uniprot id",
+                "protein", "proteins"]
+_ID_NAMES = _PROTEIN_IDS + ["id", "gene", "genes", "gene names", "gene name", "pg.genes", "gene symbol",
+                            "symbol", "name", "site", "peptide", "sequence"]
 _LABEL_NAMES = ["genes", "gene", "gene names", "gene name", "pg.genes", "gene symbol", "gene.names", "symbol",
                 "gene_symbol", "genesymbol"]
 _DESC_NAMES = ["description", "protein names", "protein description", "first.protein.description",
@@ -463,10 +464,21 @@ def load(path: str | Path, known: bool = False) -> QuantMatrix:
         if before - len(rows):  # MaxQuant's own flags, left out as every MaxQuant analysis does: not a warning
             notes.append(Info(f"{before - len(rows)} row(s) flagged {' / '.join(flags)} were left out (MaxQuant '+')"))
 
+    protein_cols = [ix[h] for h in header if h.lower() in _PROTEIN_IDS]
+
     def feature(r) -> Feature:
         fid = r[ix[idc]].strip()
         lab = r[ix[labc]].strip().split(";")[0] or fid.split(";")[0]
-        return Feature(id=fid, label=lab, description=r[ix[descc]].strip() if descc else "")
+        # An arbitrary table can use a gene, peptide or even a sample name as its feature ID.
+        protein_id = None if protein_cols else ""
+        if len(protein_cols) > 1:
+            from ionomos.downstream.atlasctx import protein_accession
+
+            # Competing accession columns must agree, even when the display ID has a preferred column.
+            ids = {protein_accession(r[j]) for j in protein_cols if r[j].strip()}
+            if len(ids) > 1:
+                protein_id = ""
+        return Feature(id=fid, label=lab, description=r[ix[descc]].strip() if descc else "", protein_id=protein_id)
 
     comps = _comparisons(header, rows)
     if comps:

@@ -5497,3 +5497,70 @@ again with only its two new tables copied, every earlier file at the destination
 record, the stale `.pin.gz` kept and named in `left[]`, and unchanged on the pass after). **Not verified**: on the
 lab PC; the DIA `.pin` names from FragPipe's documentation, not a lab run (the lab's isoDTB and TMT runs are DDA);
 and `harvest_fragpipe.ps1`'s side of rules 1 and 2 (the atlas side's).
+
+### D136 — Fetch: a request file in a synced folder asks the PC for a copy; data, never a program
+**2026-12-20.** The maintainer asked for a way to get files off the instrument PC from home: drop instructions into a
+folder of their own synced Dropbox, and have the watcher carry them out. Rules:
+1. **A request is data.** It can say `copy` (a file, a folder, a pattern), `list` (a folder, newest first, `depth`
+   1 to 3), `find` (names across the sources, bounded at 500 matches, 2 million names, two minutes), `to` (a folder
+   under `ionomos-copies`), `only` / `skip` / `since` (name patterns and a time narrowing a copy) and nothing else; a line that looks like any other instruction
+   (`delete:`, `run:`) refuses the whole request. There is no way to run a program, move, rename or delete anything
+   through it. A remote command channel would have made the synced folder a way into the PC for anyone who can
+   write to it; a copy channel limited to named folders only makes it a way out for data those folders already hold.
+2. **Only the sources, only read.** `fetch.sources` (default `paths.users_root`) bounds what can be copied or listed;
+   a path is compared after `realpath`, so `..` and links can't lead out, and links inside a folder are not
+   followed. The synced folder is never a source, and the atlas sweep leaves it out (copies there are not runs).
+3. **Whole or nothing before copying.** Every path is checked, patterns expanded, sizes summed, `fetch.max_gb` and
+   `fetch.min_free_gb` applied and two files landing on one name refused before the first byte is copied; any
+   problem sends the request to `not-done\` with every reason.
+4. **Copying is the atlas's.** `atlas._copy_verified` (D122): `.partial`, SHA-256 read back, the original's time,
+   a rename that never replaces. A file already at the destination with the same SHA-256 is "already there"; a
+   different one is left and named. So dropping a request again copies only what is missing.
+5. **The move into `working\` is the claim**, so the watcher's thread and `ionomos fetch once` never do one request
+   twice; a request left in `working\` by a stopped watcher is finished at its next start. A request is read when
+   written ten seconds ago or more (a sync app puts a file in place whole) or unchanged that long.
+6. **Seen from away.** `STATUS.txt` (every 10 minutes) says the PC is listening; the result is rewritten every
+   minute while a request runs. `poll_seconds` stays at most 60, under the heartbeat's 90 s.
+7. **Not a file still being written.** A file changed in the last two minutes (`SETTLE_S`) is named under "not yet"
+   and not copied: an acquisition in progress would otherwise land as a truncated `.raw` with a valid checksum of
+   the wrong bytes. `_copy_verified` still refuses a file that changes during the copy.
+8. **Stopped from away, checked at home.** Deleting the request from `working\` (the only control a person at home
+   has over the PC) cancels it after the file being copied. `SHA256SUMS_<request>.txt` beside the copies, in
+   `shasum -c` form, lets the person check what the sync app delivered against what was read on the PC.
+9. **One request's trouble is its own.** Requests are claimed one at a time, right before each is done. One that can't
+   be finished (a file held open by the sync app beyond a few seconds, the drive gone) stays in `working\`, has its
+   own line in `STATUS.txt`, and is tried again after 1 minute, then 2, up to an hour; the others go on. Before
+   this, an error in one left every request already claimed in `working\` until the next start, saying nothing.
+10. **A `#` in a name is a name.** A note after a value needs a space on both sides of its `#`; quotes keep any `#`.
+   `copy D:\Sam\run #2` used to be read as `D:\Sam\run`, another folder.
+11. **Room is counted for what will be written**, not for files already at the destination, so a request dropped again
+   after the drive filled up isn't refused for what it had copied.
+
+**Verified**: `tests/test_fetch.py` (settings and the config block through a Save; both request forms, quotes and
+a BOM; unknown instructions, `to:` escaping the copies folder; a folder and a pattern copied byte- and
+time-identical with the sources unchanged; the same file kept, a different one left untouched; paths outside the
+sources and `..` refused with nothing copied; the synced folder and links left out; `max_gb`, `min_free_gb`, two
+files on one name; listings; a request just written waits; one left in `working\` with a stale `.partial` finished;
+a stop leaves it in `working\`; off does nothing; the three commands and their exit codes; the sweep's
+exclusions; `find`, `only`, `skip` and `since` with their refusals and limits; a file still being written held back
+and copied when dropped again; a request deleted from `working\` cancelled; the checksum list read back). **Not verified**: on Windows and the lab PC, with a real Dropbox client syncing (its placeholders,
+conflicted copies, and a request arriving while the folder is still syncing); the app has no Fetch panel yet
+(`config.yaml` and `ionomos fetch check`).
+
+
+### D137 — CysARC protein links in interactive reports
+
+The report offers a link by accession and opens it on point or results-row activation only when
+the reader enables that option. The checkbox is local to the page and stays out of saved views.
+No request is needed to draw the report. The browser opens the public CysARC protein route in
+a separate tab without a referrer. The atlas decides coverage and handles isoforms.
+
+Use the processed feature index and require a single complete UniProt ID. Search keys include
+labels and split protein groups, so they cannot identify the protein safely. Preserve explicit
+protein columns for gene-level TMT and check additional source IDs for conflicts. Suppress the
+demo's invented IDs. A link makes no assertion about detection or site numbering. The D124
+local lookup and exports are unchanged.
+
+For a browser check, set `CYSARC_PACK` to an unpacked CysARC site and run
+`pytest tests/test_cysarc_browser.py` from `ionomos/` with Playwright available.
+`CHROMIUM_PATH` can select an existing executable. The test intercepts all web requests.

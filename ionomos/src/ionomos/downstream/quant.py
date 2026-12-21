@@ -52,6 +52,8 @@ class Feature:
     label: str
     description: str = ""
     peptides: int | None = None  # peptide (DIA-NN, FragPipe) or PSM (TMT-Integrator) evidence, when the table has it
+    # Additional source evidence for protein links only. Empty explicitly rules out a mapping, None uses the ID.
+    protein_id: str | None = None
 
 
 @dataclass
@@ -142,6 +144,7 @@ def from_isodtb_sites(path: Path) -> QuantMatrix:
         pos = pos[:-2] if pos.endswith(".0") else pos
         name = r.get("Gene") if r.get("Gene") not in (None, "", "NA") else (r.get("Entry Name") or r.get("Protein", ""))
         feats.append(Feature(id=f"{r.get('Protein', '')}|{residue}{pos}", label=f"{name} {residue}{pos}",
+                             protein_id=r.get("Protein ID") or None,
                              description=r.get("Protein Description", "") if r.get("Protein Description") != "NA" else ""))
         vals.append([num(r.get(c)) for c in cols])
     rep = {s: int(s.rsplit("_", 1)[1]) for s in samples if s.rsplit("_", 1)[-1].isdecimal()}
@@ -214,7 +217,7 @@ def from_pg_matrix(path: Path, sample_map: dict[str, tuple[str, int]] | None = N
         genes = r.get("Genes") or ""
         gid = r.get("Protein.Group") or r.get("Protein.Ids") or ""
         feats.append(Feature(id=gid, label=genes.split(";")[0] or (r.get("Protein.Names") or gid).split(";")[0],
-                             description=r.get("First.Protein.Description", ""),
+                             description=r.get("First.Protein.Description", ""), protein_id=r.get("Protein.Ids") or None,
                              peptides=_count(r.get("N.Sequences"))))
         vals.append([_log2(num(r.get(h))) for h in runs])
     missing = sorted(set(sample_map) - matched)
@@ -306,7 +309,7 @@ def from_combined_protein(path: Path) -> QuantMatrix:
     peps = next((h for h in ("Combined Total Peptides", "Total Peptides", "Combined Peptides") if h in header), None)
     feats = [Feature(id=r.get("Protein ID") or r.get("Protein", ""), label=r.get("Gene") or r.get("Entry Name") or "",
                      description=r.get("Description") or r.get("Protein Description") or "",
-                     peptides=_count(r.get(peps)) if peps else None) for r in rows]
+                     protein_id=r.get("Protein") or None, peptides=_count(r.get(peps)) if peps else None) for r in rows]
     vals = [[_log2(num(r.get(c))) for c in cols] for r in rows]
     reps = {x: int(x.rsplit("_", 1)[1]) for x in samples if x.rsplit("_", 1)[-1].isdecimal()}
     return QuantMatrix("intensity", "protein", feats, samples, vals, cond, str(path),
@@ -366,7 +369,8 @@ def from_tmt_abundance(path: Path, annotation: list[dict] | None = None) -> Quan
     # the gene tables: Index is the gene, ProteinID the accession; the protein tables: Index is the accession and
     # Gene the gene, which is the label (the volcano's names, enrichment by gene symbol)
     feats = [Feature(id=r.get("Index") or r.get("ProteinID", ""), label=r.get("Gene") or r.get("Index") or "",
-                     description=r.get("ProteinID", ""), peptides=_count(r.get("NumberPSM"))) for r in rows]
+                     description=r.get("ProteinID", ""), peptides=_count(r.get("NumberPSM")),
+                     protein_id=r.get("ProteinID") or None) for r in rows]
     vals = [[num(r.get(c)) for c in cols] for r in rows]
     reps = {}
     for c in cols:

@@ -587,6 +587,9 @@ real data:
      Analysis tab → **Check accuracy**, the same code as the command line,
      run off the Tk thread; not yet seen on screen)
 
+11. [x] **CysARC protein lookup** (D137). Volcano and MA selections share the results table's
+    keyboard path and the protein panel's link. Direct opening is opt-in for each report view.
+
 Stay deterministic. The one credible published "AI interpretation"
 (GeneAgent, Nat Methods 2025) verifies every claim against databases. Plain
 templated summaries, like the key findings, are easier to trust.
