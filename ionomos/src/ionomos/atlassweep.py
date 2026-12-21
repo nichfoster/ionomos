@@ -89,10 +89,13 @@ def roots(s: dict) -> list[str]:
 def exclusions(s: dict, env: dict | None = None, cfg=None) -> list[str]:
     """Never searched: the atlas folder, the Dropbox folders (harvest leaves them out: partial copies, and the
     destination lives there), Ionomos' own log folder (its FragPipe preflights are dry runs of real workflows) and
-    inbox, and atlas.sweep_exclude."""
+    inbox, fetch's synced folder (the copies it asked for land there, D136), and atlas.sweep_exclude."""
+    from ionomos import fetch
+
     out = [s["handoff_dir"]] if s["handoff_dir"] else []
     out += atlas.dropbox_roots(env)
     out += [str(p) for p in (getattr(cfg, "log_dir", None), getattr(cfg, "inbox", None)) if p]
+    out += [fetch.settings(cfg)["folder"]] if cfg is not None else []
     out += list(s["sweep_exclude"])
     return list(dict.fromkeys(p for p in out if p))
 

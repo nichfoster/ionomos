@@ -70,6 +70,8 @@ def defaults(root: str | None = None, users_root: str | None = None) -> dict:
         "atlas": {"enabled": False, "handoff_dir": "", "methods": ["isoDTB"], "pin_max_mb": 100, "max_tries": 10,
                   "retry_minutes": 15, "sweep": False, "sweep_roots": [], "sweep_exclude": [], "sweep_hours": 24,
                   "sweep_min_free_gb": 40},
+        # no default folder: it is a person's synced folder, whose path has spaces (D136)
+        "fetch": {"enabled": False, "folder": "", "sources": [], "max_gb": 200, "min_free_gb": 20, "poll_seconds": 30},
         "users": {"aliases": {}, "default": "", "learned_aliases_file": f"{root}/learned_aliases.yaml",
                   "ignore": ["FragPipe*", "Fasta*", "New folder*", "~*"]},
         "methods": {
@@ -394,6 +396,22 @@ def dump_config(d: dict) -> str:
                      "sweep_roots", "sweep_exclude", "sweep_hours", "sweep_min_free_gb"):
             a(f"  {_y(str(k))}: {_y(v)}")
     a("")
+    fe = d.get("fetch") if isinstance(d.get("fetch"), dict) else {}
+    a("fetch:   # copy files from this PC into a synced folder when a request file there asks (docs/FETCH.md). "
+      "Off by default")
+    a(f"  enabled: {_y(fe.get('enabled', False))}")
+    a(f"  folder: {_y(fe.get('folder', '') or '')}   # your Dropbox (or OneDrive) folder on this PC; requests go in its "
+      "ionomos-requests, copies come back in ionomos-copies (spaces are fine here)")
+    a(f"  sources: {_y(list(fe.get('sources') or []))}   # the folders a request may copy or list from; [] = "
+      "paths.users_root. Only read, never changed")
+    a(f"  max_gb: {_y(fe.get('max_gb', 200))}   # one request copies at most this many GB")
+    a(f"  min_free_gb: {_y(fe.get('min_free_gb', 20))}   # nothing is copied that would leave the synced folder's "
+      "drive with less free than this")
+    a(f"  poll_seconds: {_y(fe.get('poll_seconds', 30))}   # how often the folder is looked at")
+    for k, v in fe.items():  # a typo is written back as it was, so the loader can name it
+        if k not in ("enabled", "folder", "sources", "max_gb", "min_free_gb", "poll_seconds"):
+            a(f"  {_y(str(k))}: {_y(v)}")
+    a("")
 
     if isinstance(d.get("assistant"), dict) and d["assistant"]:  # the app doesn't edit these; keep them (D57)
         a("assistant:   # the local assistant, `ionomos ask` (docs/ASSISTANT.md); off unless enabled with a model")
@@ -436,7 +454,7 @@ def dump_config(d: dict) -> str:
 
 _PATHS = ("inbox", "users_root", "fragpipe_exe", "workflow_dir", "fasta_dir", "database", "log_dir")
 _SECTIONS = ("paths", "watcher", "fragpipe", "gui", "naming", "analysis", "qc_trend", "library", "notify", "assistant",
-             "atlas", "users", "methods")
+             "atlas", "fetch", "users", "methods")
 # analysis keys the writer always writes; then those written when set (lists, then single values). Anything else
 # a lab has in analysis: is written back as it was (_rest), so a Save never drops a setting the loader takes.
 _AN_WRITTEN = ("enabled", "test", "de_type", "log2fc", "alpha", "use_adjusted", "remove_contaminants",
@@ -551,7 +569,7 @@ def latest_backup(path: str | Path) -> Path | None:
 SECTION_WORDS = {"paths": "Folders", "watcher": "Watcher", "fragpipe": "FragPipe", "gui": "Windows",
                  "analysis": "Analysis", "notify": "Notifications", "users": "Users", "methods": "Methods",
                  "library": "Library", "qc_trend": "Instrument QC", "naming": "Naming", "assistant": "Assistant",
-                 "atlas": "Atlas"}
+                 "atlas": "Atlas", "fetch": "Fetch"}
 # blocks whose keys are names a person chose (a method, a user, a condition): shown exactly as written
 _NAMED = {("methods",), ("users", "aliases"), ("naming", "condition_codes"), ("naming", "methods"),
           ("analysis", "roles"), ("analysis", "times"), ("analysis", "doses")}

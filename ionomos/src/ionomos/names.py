@@ -224,3 +224,16 @@ ATLAS_SEND_LOCK = "atlas-send-job{job}.lock"
 ATLAS_SWEEP_STATE = "atlas-sweep.json"
 ATLAS_SWEEP_LOCK = "atlas-sweep.lock"
 ATLAS_SWEEP_NOW = "atlas-sweep-now"
+
+# Fetch (fetch.py, D136): requests dropped into a person's synced folder (fetch.folder) ask the PC to copy files
+# there. <folder>/ionomos-requests/ holds the requests, the how-to and the status the PC rewrites while it runs;
+# working/ the request being done (with its .result.txt), done/ and not-done/ the finished ones with theirs.
+# <folder>/ionomos-copies/<request name or to:>/ the copies, each written as <name>.partial and renamed once its
+# SHA-256 matches (ATLAS_PARTIAL_SUFFIX). New after 0.22, so there is no LabWatch-era twin.
+FETCH_REQUESTS_DIR = "ionomos-requests"
+FETCH_COPIES_DIR = "ionomos-copies"
+FETCH_WORKING_DIR = "working"
+FETCH_DONE_DIR = "done"
+FETCH_NOT_DONE_DIR = "not-done"
+FETCH_STATUS_FILE = "STATUS.txt"
+FETCH_HOWTO_FILE = "HOW-TO.txt"
