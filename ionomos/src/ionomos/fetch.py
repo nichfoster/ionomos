@@ -57,6 +57,8 @@ MAX_FILES = 100_000         # files in one request
 MAX_LIST_LINES = 5_000      # lines of one listing
 MAX_DEPTH = 3               # deepest `depth:` a listing takes
 SETTLE_S = 120.0            # a file changed this recently may still be being written: not copied yet
+LOCKED_WAITS_S = (0.2, 0.5, 1.0, 2.0)  # a file another program has open: the waits between tries
+RETRY_FIRST_S, RETRY_MAX_S = 60.0, 3600.0  # a request that could not be finished: the wait doubles up to this
 FIND_MAX_RESULTS = 500      # matches one `find` reports
 FIND_MAX_ENTRIES = 2_000_000  # names one request's `find` looks at
 FIND_MAX_S = 120.0          # seconds one request's `find` may take
@@ -225,8 +227,19 @@ def parse_since(v: str, now: datetime | None = None) -> float:
     raise RequestError(f"since: {v!r} isn't a time; write a date (2026-12-01), today, yesterday, or e.g. 3 days")
 
 
+def _without_note(v: str) -> str:
+    """The value without a note after it (` # like this`). A # is a note only with a space on both sides and outside
+    quotes: `run #2` is a folder's name, and cutting it would ask for another folder, `run`."""
+    v = v.strip()
+    if v[:1] in _QUOTES:
+        end = v.find(_QUOTES[v[0]], 1)
+        if end > 0 and re.fullmatch(r"\s*(#.*)?", v[end + 1:]):
+            return v[: end + 1]
+    return re.sub(r"(^|\s+)#(\s.*)?$", "", v).strip()
+
+
 def _values(rest: str) -> list[str]:
-    rest = re.sub(r"\s+#.*$", "", rest).strip()
+    rest = _without_note(rest)
     if not rest:
         return []
     if rest.startswith("[") and rest.endswith("]"):
@@ -287,7 +300,8 @@ def parse(text: str) -> Request:
         if m and m.group(2) == ":" and not re.match(r"^[A-Za-z]:[\\/]", line):
             raise RequestError(f"line {n}: {word!r} is not something a request can ask; only "
                                f"{', '.join(KEYWORDS)} are understood (nothing is ever deleted, moved or run)")
-        getattr(req, current if current in ("copy", "list", "find", "only", "skip") else "copy").append(_unquote(line))
+        getattr(req, current if current in ("copy", "list", "find", "only", "skip") else "copy").append(
+            _unquote(_without_note(line)))
     if req.list:
         req.list_roots = False
     for word in ("only", "skip", "find"):
@@ -496,12 +510,21 @@ def plan(req: Request, request_name: str, folder: Path, roots: list[Path], s: di
     if p.total > s["max_gb"] * 1e9:
         p.problems.append(f"{_size(p.total)} asked for; one request copies at most {s['max_gb']:g} GB "
                           "(fetch.max_gb on the PC)")
-    if p.items and not p.problems:
+    # a name already taken there is never written (the same file is kept, a different one left), so it needs no room:
+    # a request dropped again after a full drive must not be refused for what it copied the first time
+    need = sum(it.size for it in p.items if not _exists(it.dst))
+    if need and not p.problems:
         free = _free_bytes(folder)
-        if free is not None and free - p.total < s["min_free_gb"] * 1e9:
-            p.problems.append(f"the synced folder's drive has {_size(free)} free; copying {_size(p.total)} would "
+        if free is not None and free - need < s["min_free_gb"] * 1e9:
+            p.problems.append(f"the synced folder's drive has {_size(free)} free; copying {_size(need)} would "
                               f"leave less than {s['min_free_gb']:g} GB (fetch.min_free_gb)")
     return p
+
+
+def _exists(path: Path) -> bool:
+    from ionomos.atlas import _fs
+
+    return os.path.lexists(_fs(path))
 
 
 def _free_bytes(path: Path) -> int | None:
@@ -789,6 +812,17 @@ def _write(path: Path, text: str) -> None:
     _write_new_or_same(path, text.encode("utf-8"))
 
 
+def _patient(fn, *args):
+    """fn(*args), tried again for a few seconds while Windows says another program has the file open: a sync app
+    opens each new file in its folder to upload it."""
+    for wait in LOCKED_WAITS_S:
+        try:
+            return fn(*args)
+        except PermissionError:
+            time.sleep(wait)
+    return fn(*args)
+
+
 def _move_new(src: Path, dst: Path) -> Path:
     """Rename that never replaces; a (2), (3) ... name when the target exists."""
     from ionomos.atlas import _rename_new
@@ -858,7 +892,8 @@ What happens
 """
 
 
-def status_text(s: dict, roots: list[Path], busy: str = "", last: str = "", host: str = "") -> str:
+def status_text(s: dict, roots: list[Path], busy: str = "", last: str = "", host: str = "",
+                stuck: list[str] | None = None) -> str:
     host = host or socket.gethostname()
     lines = [f"Ionomos on {host} is watching this folder for requests (see {names.FETCH_HOWTO_FILE}).",
              f"last looked: {datetime.now():%Y-%m-%d %H:%M} (the PC's time; rewritten every "
@@ -870,6 +905,7 @@ def status_text(s: dict, roots: list[Path], busy: str = "", last: str = "", host
              f"now:         {busy or 'waiting for a request'}"]
     if last:
         lines.append(f"last:        {last}")
+    lines += [f"not finished: {x}" for x in stuck or []]
     return "\n".join(lines) + "\n"
 
 
@@ -978,9 +1014,14 @@ def _finish(path: Path, result: Path, o: Outcome) -> Outcome:
     o.ended = datetime.now()
     rq = path.parent.parent if path.parent.name == names.FETCH_WORKING_DIR else path.parent
     where = rq / (names.FETCH_NOT_DONE_DIR if o.state == NOT_DONE else names.FETCH_DONE_DIR)
-    _write(result, result_text(o))
-    name = _move_new(path, where / path.name).name if path.exists() else path.name  # gone: cancelled
-    _move_new(result, where / (name + RESULT_SUFFIX))
+    text = result_text(o)
+    _patient(_write, result, text)
+    name = _patient(_move_new, path, where / path.name).name if path.exists() else path.name  # gone: cancelled
+    try:
+        _patient(_move_new, result, where / (name + RESULT_SUFFIX))
+    except PermissionError as exc:  # the request is done and moved: its result must be beside it all the same
+        log.warning("fetch %s: %s is held open (%s); its result is written again in %s", name, result, exc, where)
+        _write(where / (name + RESULT_SUFFIX), text)
     log.info("fetch %s: %s (%d copied, %d already there, %d differ, %d failed, %d not yet)", path.name, o.state,
              len(o.copied), len(o.same), len(o.differ), len(o.failed), len(o.waiting))
     return o
@@ -1023,9 +1064,11 @@ class FetchLoop:
         self.heartbeat = heartbeat
         self._stop = threading.Event()
         self._seen: dict[Path, tuple] = {}
-        self._resumed = False
+        self._resumed: Path | None = None      # the synced folder whose working\\ was looked through
+        self._again: dict[Path, tuple[float, float]] = {}  # not finished: (when to try again, the wait before it)
         self._status_at = float("-inf")  # the first pass writes STATUS.txt whatever the uptime
         self._last = ""
+        self._stuck: dict[Path, str] = {}  # what STATUS.txt says about each request of _again that failed
 
     def stop(self) -> None:
         self._stop.set()
@@ -1040,7 +1083,7 @@ class FetchLoop:
         self._status_at = time.monotonic()
         try:
             _write(requests_dir(Path(s["folder"])) / names.FETCH_STATUS_FILE,
-                   status_text(s, roots, busy=busy, last=self._last))
+                   status_text(s, roots, busy=busy, last=self._last, stuck=list(self._stuck.values())))
         except OSError as exc:
             log.warning("fetch: can't write %s: %s", names.FETCH_STATUS_FILE, exc)
 
@@ -1055,27 +1098,60 @@ class FetchLoop:
             return []
         roots = sources(cfg, s)
         prepare(folder)
-        todo: list[Path] = []
-        if not self._resumed:
-            self._resumed = True
-            todo += unfinished(folder)
-        for p in pending(folder):
-            if ready(p, self._seen):
-                got = claim(p)
-                self._seen.pop(p, None)
-                if got is not None:
-                    todo.append(got)
+        if self._resumed != folder:  # the first pass, or fetch.folder was changed
+            self._resumed = folder
+            self._again = {p: (float("-inf"), 0.0) for p in unfinished(folder)}
+            self._stuck = {}
         out: list[Outcome] = []
-        for w in todo:
+        for w in [p for p, (at, _wait) in self._again.items() if time.monotonic() >= at]:
             if self._stop.is_set():
                 break
-            self._beat(f"busy: {w.name}", force=True)
-            self._status(s, roots, busy=f"copying for {w.name}", force=True)
-            o = handle(w, cfg, s, on_progress=lambda m: self._beat(f"busy: {m}"), stop=self._stop)
-            self._last = f"{w.name}: {o.state} ({datetime.now():%Y-%m-%d %H:%M})"
-            out.append(o)
+            if w.exists():
+                self._do(w, cfg, s, roots, out)
+            else:  # deleted from working\\ while it waited: cancelled
+                self._again.pop(w)
+                self._stuck.pop(w, None)
+        # claimed one at a time, right before it is done: whatever goes wrong with one, the others are not left in
+        # working\\, where only the next start would look
+        for p in pending(folder):
+            if self._stop.is_set():
+                break
+            if not ready(p, self._seen):
+                continue
+            try:
+                got = claim(p)
+            except OSError as exc:  # held open: still in ionomos-requests, so read on the next pass
+                log.warning("fetch: can't take %s yet: %s", p.name, exc)
+                continue
+            self._seen.pop(p, None)
+            if got is not None:
+                self._do(got, cfg, s, roots, out)
         self._status(s, roots, force=bool(out))
         return out
+
+    def _do(self, w: Path, cfg, s: dict, roots: list[Path], out: list[Outcome]) -> None:
+        """One claimed request. When it can't be finished (the result can't be written, the drive went away), it
+        stays in working\\ and is tried again later, and STATUS.txt says so; copies already made are kept."""
+        def progress(m: str) -> None:
+            self._beat(f"busy: {m}")
+            self._status(s, roots, busy=f"copying for {m}")  # hours of copying must not look like a stopped PC
+
+        self._beat(f"busy: {w.name}", force=True)
+        self._status(s, roots, busy=f"copying for {w.name}", force=True)
+        try:
+            o = handle(w, cfg, s, on_progress=progress, stop=self._stop)
+        except Exception as exc:  # noqa: BLE001 - one request must not stop the others
+            wait = min(max(self._again.get(w, (0.0, 0.0))[1] * 2, RETRY_FIRST_S), RETRY_MAX_S)
+            self._again[w] = (time.monotonic() + wait, wait)
+            log.exception("fetch %s: not finished; tried again in %d min", w.name, round(wait / 60))
+            self._stuck[w] = (f"{w.name}: {exc}; tried again {wait / 60:.0f} min after "
+                              f"{datetime.now():%Y-%m-%d %H:%M}")
+            self._status(s, roots, force=True)
+            return
+        self._again.pop(w, None)
+        self._stuck.pop(w, None)
+        self._last = f"{w.name}: {o.state} ({datetime.now():%Y-%m-%d %H:%M})"
+        out.append(o)
 
     def run_forever(self) -> None:
         log.info("fetch thread started")
@@ -1189,21 +1265,28 @@ def run_cli(args) -> int:
     prepare(folder)
     outs = []
     waiting = []
+    stuck = False
     for p in pending(folder):
         if not ready(p, {}):
             waiting.append(p.name)
             continue
-        got = claim(p)
-        if got is not None:
-            outs.append(handle(got, cfg, s, on_progress=(lambda m: print(f"  {m}", end="\r")) if args.verbose else None))
+        try:
+            got = claim(p)
+            if got is not None:
+                outs.append(handle(got, cfg, s, on_progress=(lambda m: print(f"  {m}", end="\r")) if args.verbose
+                                   else None))
+        except OSError as exc:
+            stuck = True
+            print(f"{p.name}: not finished ({exc}); drop it again, or the watcher finishes it at its next start",
+                  file=sys.stderr)
     for o in outs:
         print(f"{o.request}: {o.state} ({len(o.copied)} copied, {len(o.same)} already there, {len(o.differ)} differ, "
               f"{len(o.failed)} failed)")
     for w in waiting:
         print(f"{w}: arrived just now; it is read in a few seconds")
-    if not outs and not waiting:
+    if not outs and not waiting and not stuck:
         print(f"no requests in {requests_dir(folder)}")
-    return 0 if all(o.ok for o in outs) else 1
+    return 0 if all(o.ok for o in outs) and not stuck else 1
 
 
 def add_parser(sub):

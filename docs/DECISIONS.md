@@ -5527,6 +5527,14 @@ folder of their own synced Dropbox, and have the watcher carry them out. Rules:
 8. **Stopped from away, checked at home.** Deleting the request from `working\` (the only control a person at home
    has over the PC) cancels it after the file being copied. `SHA256SUMS_<request>.txt` beside the copies, in
    `shasum -c` form, lets the person check what the sync app delivered against what was read on the PC.
+9. **One request's trouble is its own.** Requests are claimed one at a time, right before each is done. One that can't
+   be finished (a file held open by the sync app beyond a few seconds, the drive gone) stays in `working\`, has its
+   own line in `STATUS.txt`, and is tried again after 1 minute, then 2, up to an hour; the others go on. Before
+   this, an error in one left every request already claimed in `working\` until the next start, saying nothing.
+10. **A `#` in a name is a name.** A note after a value needs a space on both sides of its `#`; quotes keep any `#`.
+   `copy D:\Sam\run #2` used to be read as `D:\Sam\run`, another folder.
+11. **Room is counted for what will be written**, not for files already at the destination, so a request dropped again
+   after the drive filled up isn't refused for what it had copied.
 
 **Verified**: `tests/test_fetch.py` (settings and the config block through a Save; both request forms, quotes and
 a BOM; unknown instructions, `to:` escaping the copies folder; a folder and a pattern copied byte- and

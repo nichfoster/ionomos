@@ -35,7 +35,8 @@ button.on{background:var(--text);color:var(--page);border-color:var(--text)}
 select,input[type=number],input[type=search],input[type=text]{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:5px 9px}
 input[type=number]{width:78px}
 input[type=search]{min-width:220px}
-label.ctl{display:inline-flex;align-items:center;gap:6px;color:var(--text2);font-size:13px}
+label.ctl{display:inline-flex;align-items:center;gap:6px;color:var(--text2);font-size:13px;max-width:100%}
+label.ctl select{min-width:0;max-width:100%}  /* a long comparison name must not widen a phone's page */
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:18px 0}
 .tile{background:var(--surface);border:1px solid var(--ring);border-radius:10px;padding:12px 14px}
 .tile .k{color:var(--text2);font-size:12px}.tile .v{font-size:26px;font-weight:620;font-variant-numeric:tabular-nums}
@@ -65,6 +66,7 @@ border-radius:12px;padding:10px 14px;margin:12px 0;position:sticky;top:44px;z-in
 .detail table{font-size:12px;table-layout:auto}
 .detail th,.detail td{padding:4px 5px;white-space:normal}
 .detail td.n{white-space:nowrap}
+.detail td:first-child{overflow-wrap:anywhere}  /* a long comparison name must not push the numbers out of the card */
 .empty{color:var(--muted);font-size:13px;padding:30px 8px;text-align:center}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .chip{border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:12px;cursor:pointer;background:var(--surface)}
@@ -91,7 +93,7 @@ tr.focus{background:var(--sunk);box-shadow:inset 3px 0 0 var(--accent)}
 .methods{color:var(--text2);max-width:84ch}
 .kv{display:grid;grid-template-columns:max-content 1fr;gap:3px 16px;font-size:13px}
 .kv div:nth-child(odd){color:var(--text2)}
-.files li{margin:3px 0}
+.files li{margin:3px 0;overflow-wrap:anywhere}
 .issues{display:grid;gap:8px;margin:14px 0}
 .issue{border-radius:10px;padding:10px 14px;border:1px solid var(--ring);background:var(--surface);border-left:4px solid var(--muted)}
 .issue.error{border-left-color:var(--up)}.issue.input{border-left-color:var(--c3)}.issue.warning{border-left-color:var(--muted)}

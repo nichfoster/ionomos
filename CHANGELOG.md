@@ -23,9 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`fetch.min_free_gb`) and nothing is copied. Nothing is run, nothing on the PC changed, nothing at the destination
   overwritten; a request left part way is finished at the next start, and dropping one again copies only what is
   missing. `ionomos fetch check | try REQUEST | once`. Its own thread (`fetch`) in `ionomos run`; off by default.
-  The atlas drive sweep never searches the synced folder.
+  The atlas drive sweep never searches the synced folder. A request that can't be finished (a file held open by the
+  sync app, the drive gone) is tried again by itself and named in `STATUS.txt` without holding up the others.
 - The protein panel links a single UniProt accession to CysARC. An optional checkbox opens
   the protein directly from volcano or MA points and results rows (D137).
+
+### Fixed
+
+- **Long comparison names in the report**: they no longer widen the page past a phone's screen, nor push the adjusted p
+  out of the feature panel's card on a desktop.
 
 ### Changed
 

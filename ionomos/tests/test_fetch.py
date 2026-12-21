@@ -433,3 +433,126 @@ def test_try_shows_what_is_narrowed_and_not_yet(fx, capsys):
     assert "would copy 1 file(s)" in out and "skip *.tsv: 1 left out" in out
     assert "not yet" in out and "hela_1.raw" in out
     assert not fx["copies"].exists() or not _files(fx["copies"], sums=True)
+
+
+# --------------------------------------------------------------------- names with #, locks, room, status --
+
+
+@pytest.mark.parametrize("line, path", [
+    ("copy D:\\Sam\\run #2", "D:\\Sam\\run #2"),                # cut at the #, this would copy another folder
+    ("- D:\\Sam\\run #2", "D:\\Sam\\run #2"),
+    ("D:\\Sam\\run #2", "D:\\Sam\\run #2"),
+    ('copy "D:\\Sam\\run # 2"', "D:\\Sam\\run # 2"),
+    ('copy "D:\\Sam\\run # 2"  # the second', "D:\\Sam\\run # 2"),
+    ("copy D:\\Sam\\run  # the first", "D:\\Sam\\run"),
+    ("D:\\Sam\\run  # the first", "D:\\Sam\\run"),
+])
+def test_a_hash_in_a_name_is_not_a_note(line, path):
+    assert fetch.parse(line).copy == [path]
+
+
+def test_a_note_alone_after_a_keyword():
+    assert fetch.parse("copy: # these\n  - D:\\Sam\\x\nto: a # here\n") == fetch.Request(copy=["D:\\Sam\\x"], to="a")
+
+
+def _loop(fx):
+    return fetch.FetchLoop(lambda: fx["cfg"])
+
+
+def test_one_request_that_cannot_be_finished_does_not_strand_the_others(fx, monkeypatch):
+    for n in ("a", "b", "c"):
+        _drop(fx, f"{n}.txt", f"copy {fx['run']}\nto: {n}\n")
+    real, calls = fetch._finish, []
+
+    def once_broken(*a):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError(5, "the drive went away")
+        return real(*a)
+
+    monkeypatch.setattr(fetch, "_finish", once_broken)
+    loop = _loop(fx)
+    assert [o.state for o in loop.run_once()] == [fetch.DONE, fetch.DONE]
+    assert [p.name[16:] for p in fetch.unfinished(fx["synced"])] == ["a.txt"]
+    status = fx["rq"] / names.FETCH_STATUS_FILE
+    assert "a.txt: [Errno 5] the drive went away; tried again 1 min after" in status.read_text(encoding="utf-8")
+    assert loop.run_once() == []  # not at once: its copies would be read again every pass
+    w, (_at, wait) = next(iter(loop._again.items()))
+    assert wait == fetch.RETRY_FIRST_S
+    loop._again[w] = (float("-inf"), wait)
+    (o,) = loop.run_once()
+    assert o.state == fetch.DONE and len(o.same) == 3 and not o.copied
+    assert not fetch.unfinished(fx["synced"]) and not loop._again
+    assert "not finished" not in status.read_text(encoding="utf-8")
+
+
+def test_a_request_held_open_is_taken_on_a_later_pass(fx, monkeypatch):
+    for n in ("a", "b"):
+        _drop(fx, f"{n}.txt", f"copy {fx['run']}\nto: {n}\n")
+    real = fetch.claim
+
+    def held(p, now=None):
+        if p.name == "a.txt":
+            raise PermissionError(13, "in use")
+        return real(p, now)
+
+    loop = _loop(fx)
+    monkeypatch.setattr(fetch, "claim", held)
+    assert [o.request[16:] for o in loop.run_once()] == ["b.txt"]
+    monkeypatch.setattr(fetch, "claim", real)
+    assert [o.request[16:] for o in loop.run_once()] == ["a.txt"]
+
+
+def test_a_result_the_sync_app_holds_open_still_lands_beside_its_request(fx, monkeypatch):
+    monkeypatch.setattr(fetch, "LOCKED_WAITS_S", (0.0, 0.0))
+    real, tries = fetch._move_new, []
+
+    def held(src, dst):
+        if src.name.endswith(fetch.RESULT_SUFFIX):
+            tries.append(1)
+            raise PermissionError(13, "in use")
+        return real(src, dst)
+
+    monkeypatch.setattr(fetch, "_move_new", held)
+    _drop(fx, "a.txt", f"copy {fx['run']}\n")
+    (o,) = _loop(fx).run_once()
+    done = fx["rq"] / names.FETCH_DONE_DIR
+    assert o.state == fetch.DONE and len(tries) == 3
+    assert (done / (o.request + fetch.RESULT_SUFFIX)).read_text(encoding="utf-8").startswith("Ionomos fetch: DONE")
+
+
+def test_a_changed_folder_has_its_unfinished_requests_done(fx):
+    loop = _loop(fx)
+    assert loop.run_once() == []
+    other = fx["root"] / "Other sync"
+    fetch.prepare(other)
+    left = fetch.requests_dir(other) / names.FETCH_WORKING_DIR / "20261210-120000_a.txt"
+    left.write_text(f"copy {fx['run']}\n", encoding="utf-8")
+    fx["cfg"].fetch["folder"] = str(other)
+    assert [o.state for o in loop.run_once()] == [fetch.DONE]
+
+
+def test_room_is_only_needed_for_what_is_not_there_yet(fx, monkeypatch):
+    s = dict(fx["s"], min_free_gb=1)
+    req = fetch.parse(f"copy {fx['run']}\nto: a")
+    monkeypatch.setattr(fetch, "_free_bytes", lambda p: int(1e9) + 1500)  # room for 1500 bytes; the run has 3004
+    args = (req, "a.txt", fx["synced"], [fx["general"]], s)
+    assert "would leave less than 1 GB" in fetch.plan(*args).problems[0]
+    big = fx["copies"] / "a" / fx["run"].name / "a_2.raw"
+    big.parent.mkdir(parents=True)
+    big.write_bytes(b"B" * 2000)
+    assert not fetch.plan(*args).problems
+
+
+def test_status_is_kept_fresh_during_a_long_copy(fx, monkeypatch):
+    monkeypatch.setattr(fetch, "STATUS_EVERY_S", 0.0)
+    seen, real = [], fetch.copy_item
+
+    def spy(it):
+        seen.append((fx["rq"] / names.FETCH_STATUS_FILE).read_text(encoding="utf-8"))
+        return real(it)
+
+    monkeypatch.setattr(fetch, "copy_item", spy)
+    _drop(fx, "a.txt", f"copy {fx['run']}\n")
+    _loop(fx).run_once()
+    assert "1 of 3 files" in seen[1] and "2 of 3 files" in seen[2]
