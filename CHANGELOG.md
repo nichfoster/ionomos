@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-21
+
 ### Added
 
 - **Fetch: ask the PC for files from anywhere** (D136, docs/FETCH.md). With `fetch:` on, the watcher reads requests
