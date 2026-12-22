@@ -59,13 +59,17 @@ def test_defaults_and_custom_settings(pc, lab):
     assert configio.read_config(path)["methods"] == data["methods"]
 
 
-def test_archive_folders(tmp_path):
+def test_archive_folders(tmp_path, monkeypatch):
     (tmp_path / "other").mkdir()
     project = tmp_path / "runs"
     (project / "run").mkdir(parents=True)
     (project / "run" / "test.RAW").touch()
     assert fetchsetup.archive_folders(tmp_path) == [project]
     assert fetchsetup.archive_folders(tmp_path, 0) == []
+    # Windows may return the same tick more than once. The deadline itself is already too late.
+    ticks = iter([0, 1])
+    monkeypatch.setattr(fetchsetup.time, "monotonic", lambda: next(ticks, 1))
+    assert fetchsetup.archive_folders(tmp_path, 1) == []
 
 
 @pytest.mark.parametrize("fault", ["space", "queued", "working", "changed", "missing", "backup", "corrupt"])

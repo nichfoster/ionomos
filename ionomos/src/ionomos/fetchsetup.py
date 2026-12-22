@@ -75,10 +75,10 @@ def archive_folders(drive: Path, seconds: float = 6) -> list[Path]:
     """Suggest only top-level archive folders with evidence of raw data. Bound work on the instrument disk."""
     until = time.monotonic() + seconds
     found = []
-    if not drive.is_dir():
+    if seconds <= 0 or not drive.is_dir():
         return found
     for child in sorted(drive.iterdir()):
-        if time.monotonic() > until:
+        if time.monotonic() >= until:
             break
         if child.name.startswith((".", "$")) or child.name.lower() in {"system volume information", "windows",
                                                                      "users", "program files", "program files (x86)"}:
@@ -86,7 +86,7 @@ def archive_folders(drive: Path, seconds: float = 6) -> list[Path]:
         if not child.is_dir() or fetch._is_reparse(str(child)) or not _local(child):
             continue
         for i, (parent, dirs, files) in enumerate(os.walk(child)):
-            if i >= 200 or time.monotonic() > until:
+            if i >= 200 or time.monotonic() >= until:
                 break
             if any(name.lower().endswith(".raw") for name in files):
                 found.append(child)
