@@ -47,7 +47,7 @@ from ionomos import __version__, names
 
 log = logging.getLogger("ionomos.fetch")
 
-DEFAULTS = {"enabled": False, "folder": "", "sources": [], "max_gb": 200, "min_free_gb": 20, "poll_seconds": 30}
+DEFAULTS = {"enabled": False, "raw_only": False, "folder": "", "sources": [], "max_gb": 200, "min_free_gb": 20, "poll_seconds": 30}
 REQUEST_EXTS = (".txt", ".yaml", ".yml")
 RESULT_SUFFIX = ".result.txt"
 STABLE_S = 10.0             # a request unchanged this long (or written this long ago) is read
@@ -102,6 +102,10 @@ def settings_from(raw) -> dict:
         if not isinstance(v, bool):
             raise FetchError("enabled must be true or false (without quotes)")
         out["enabled"] = v
+    if "raw_only" in raw:
+        if not isinstance(raw["raw_only"], bool):
+            raise FetchError("raw_only must be true or false")
+        out["raw_only"] = raw["raw_only"]
     v = raw.get("folder")
     if v is not None:
         if not isinstance(v, str):
@@ -257,6 +261,8 @@ def parse(text: str) -> Request:
     Lines starting with # are notes. RequestError for anything else that looks like an instruction (`delete:`,
     `move ...:`): a request either is understood whole or is not done at all."""
     req = Request()
+    if text.strip() == "ping":  # setup round trip, no directory listing or copy
+        return req
     current = "copy"
     for n, raw in enumerate(text.lstrip("\ufeff").splitlines(), 1):
         line = raw.strip()
@@ -449,6 +455,9 @@ def plan(req: Request, request_name: str, folder: Path, roots: list[Path], s: di
     p = Plan()
 
     def add(src: Path, dst: Path, st: os.stat_result) -> None:
+        if s.get("raw_only") and (src.suffix.lower() != ".raw" or ":" in src.name or _is_reparse(str(src))):
+            p.filtered += 1
+            return
         (p.waiting if now - st.st_mtime < SETTLE_S else p.items).append(Item(src, dst, st.st_size))
 
     try:
@@ -496,7 +505,7 @@ def plan(req: Request, request_name: str, folder: Path, roots: list[Path], s: di
     if req.list_roots:
         p.listings.extend(roots)
     if req.copy and not p.problems and not (p.items or p.waiting):
-        p.problems.append("found no file to copy" + (f" ({p.filtered:,} left out by only / skip / since)"
+        p.problems.append("found no eligible .raw files (fetch.raw_only)" if s.get("raw_only") else "found no file to copy" + (f" ({p.filtered:,} left out by only / skip / since)"
                                                      if req.filtered else " (the folders are empty)"))
     if len(p.items) + len(p.waiting) > MAX_FILES:
         p.problems.append(f"more than {MAX_FILES:,} files; ask for fewer folders at a time")
@@ -515,6 +524,8 @@ def plan(req: Request, request_name: str, folder: Path, roots: list[Path], s: di
     need = sum(it.size for it in p.items if not _exists(it.dst))
     if need and not p.problems:
         free = _free_bytes(folder)
+        if free is None and s.get("raw_only"):
+            p.problems.append("cannot check space on the synced drive; check the drive and retry")
         if free is not None and free - need < s["min_free_gb"] * 1e9:
             p.problems.append(f"the synced folder's drive has {_size(free)} free; copying {_size(need)} would "
                               f"leave less than {s['min_free_gb']:g} GB (fetch.min_free_gb)")
@@ -903,6 +914,8 @@ def status_text(s: dict, roots: list[Path], busy: str = "", last: str = "", host
              f"limits:      {s['max_gb']:g} GB a request; stops before the drive has less than "
              f"{s['min_free_gb']:g} GB free",
              f"now:         {busy or 'waiting for a request'}"]
+    if s.get("raw_only"):
+        lines.append("copies:      .raw files only (list and find still show other names)")
     if last:
         lines.append(f"last:        {last}")
     lines += [f"not finished: {x}" for x in stuck or []]
@@ -1154,6 +1167,14 @@ class FetchLoop:
         out.append(o)
 
     def run_forever(self) -> None:
+        import sys
+
+        from ionomos import service
+
+        if getattr(sys, "frozen", False) and service.elevated():
+            log.warning("Fetch paused: use the limited logon task or restart the watcher without administrator rights.")
+            self._stop.wait()
+            return
         log.info("fetch thread started")
         while not self._stop.is_set():
             try:

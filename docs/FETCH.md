@@ -10,7 +10,31 @@ Nothing new has to be installed on the PC: the sync app is already there or is t
 watcher (`ionomos run`) does the reading and copying in a thread of its own (`fetch`). Decision: D136. Code:
 `ionomos/src/ionomos/fetch.py`.
 
-## Set it up on the PC (once)
+## Automatic setup on Windows
+
+Sign in to the desktop Dropbox app with the lab account. Right-click the installed Ionomos app and choose
+**Run as administrator** under that same Windows account. On first use, check the proposed folders and
+approve only if everyone who can write requests is allowed to see the data. No YAML edits are needed.
+
+- Setup uses the saved Fetch folder, or creates `Ionomos-Fetch` beside the atlas hand-off. Otherwise it looks
+  for one matching team folder, falling back to the root of a single Dropbox account. Multiple matches need
+  an explicit `fetch.folder`. Check the destination shown, including who shares its parent.
+- A new setup includes `paths.users_root` and proposes top-level folders on `D:` where a brief scan found
+  raw files. A slow or disconnected archive may be missed. It never adds an entire drive. Custom source
+  lists are kept. Anyone with request access can list names in those folders. New automatic setups use
+  `raw_only: true` so only `.raw` files can be copied, including for direct paths. They limit each request
+  to 25 GB and reserve 40 GB locally, keeping stricter limits.
+- Setup checks local writes and space, saves a backup of existing settings before changing them and
+  registers the limited sign-in task. A running watcher reloads settings without stopping a search.
+  The installed watcher pauses Fetch if the watcher itself runs as administrator. Start it normally.
+- The PC sends itself a unique `ping` request that lists and copies nothing. A successful test shows the
+  local watcher answered. Check for an up-to-date `ionomos-requests\STATUS.txt` on the other computer
+  to verify Dropbox sync. Ionomos cannot check cloud quota or repair account sign-in.
+- Run as administrator again to repair missing folders or retry. Setup retries temporary failures twice,
+  then shows the issue. Review any pre-existing requests before enabling. A failed watcher check can
+  leave Fetch configured. Set `fetch.enabled: false` to turn it off. Decline setup to keep it off.
+
+## Manual setup on the PC
 
 1. Sign the sync app in on the PC with the account whose folder you will use, and let it sync that folder.
 2. In `config.yaml` (the app's Save keeps the block; `ionomos init` writes it, off):

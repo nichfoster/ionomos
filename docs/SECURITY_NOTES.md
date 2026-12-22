@@ -20,6 +20,11 @@ round-4 security audit (2026-10-15); keep it in step with the code.
 
 ## Fetch requests (`fetch.py`, D136)
 
+With [automatic Windows setup](FETCH.md) (D138), review who can write to the proposed Dropbox folder
+before enabling. The limited watcher answers a `ping` without listing or copying files. New automatic
+setups restrict copies to the `.raw` extension. The extension does not verify file contents. Listings
+and searches can disclose other filenames. Keep access restricted to trusted collaborators.
+
 A request arrives through a synced folder, so whoever can write there writes it. **Protected:** nothing in a
 request is run (it is parsed for `copy`, `list`, `find`, `to`, `depth`, `only`, `skip`, `since` and refused whole
 on anything else; `find`, `only` and `skip` take names, never paths, and are matched with `fnmatch`, not a regular

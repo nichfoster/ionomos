@@ -230,6 +230,7 @@ ATLAS_SWEEP_NOW = "atlas-sweep-now"
 # working/ the request being done (with its .result.txt), done/ and not-done/ the finished ones with theirs.
 # <folder>/ionomos-copies/<request name or to:>/ the copies, each written as <name>.partial and renamed once its
 # SHA-256 matches (ATLAS_PARTIAL_SUFFIX). New after 0.22, so there is no LabWatch-era twin.
+FETCH_FOLDER = "Ionomos-Fetch"
 FETCH_REQUESTS_DIR = "ionomos-requests"
 FETCH_COPIES_DIR = "ionomos-copies"
 FETCH_WORKING_DIR = "working"

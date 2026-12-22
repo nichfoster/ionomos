@@ -26,6 +26,9 @@ even for that: a USB stick does it ([Updating a PC with no internet](#updating-a
 
 ---
 
+For [automatic Dropbox Fetch setup](FETCH.md), run the installed app as administrator under the
+Dropbox account and review the proposed folders once. The watcher runs under the limited sign-in task.
+
 ## Way A — the installer (recommended)
 
 ### A1. Get the installer (1 min)

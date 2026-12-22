@@ -409,6 +409,8 @@ class App:
         self.root.after(300, self.refresh_setup)  # the quick check on start (S3.2); Today shows its one line
         self.root.after(600, self._after_update_restart)
         self.root.after(2500, self.check_downloaded_update)
+        if IS_WIN and getattr(sys, "frozen", False) and service.elevated() and not self.config_error:
+            self.root.after(900, self._setup_fetch)
         self._start_popups()
         self._start_drops()
         if self.config_error:
@@ -2414,6 +2416,59 @@ class App:
 
         self.run_bg(f"installing Ionomos {version}", stop_then_install, done, key="install_update")
 
+    def _setup_fetch(self, retries: int = 2):
+        """Admin launch. Keep disk scans, Task Scheduler and the watcher round trip off the UI thread."""
+        from ionomos import fetchsetup
+
+        path = self.config_path
+
+        def failed(error):
+            if path != self.config_path:
+                return
+            message = str(error)
+            self.set_status("Dropbox Fetch needs attention — see Run & Test", ok=False)
+            self.out.write(f"Dropbox Fetch: {message}")
+            if retries and isinstance(error, (OSError, fetchsetup.SetupError)) and not isinstance(error, TimeoutError):
+                self.set_status("Dropbox Fetch will retry in 10 seconds — see Run & Test", ok=False)
+                self.root.after(10000, lambda: path == self.config_path and self._setup_fetch(retries - 1))
+            elif messagebox.askretrycancel("Dropbox Fetch", f"{message}\n\nFix the issue and choose Retry. "
+                                           "Cancel leaves your files in place.", parent=self.root):
+                self._setup_fetch()
+
+        def proposed(plan, err):
+            if err:
+                return failed(err)
+            if path != self.config_path or self.dirty():
+                self.set_status("Save your changes, then reopen as administrator to set up Dropbox Fetch.", ok=False)
+                return
+            if plan.first and not messagebox.askyesno("Dropbox Fetch", plan.permission(), default="no", parent=self.root):
+                self.set_status("Dropbox Fetch remains off.")
+                return
+            self.run_bg("checking folders and saving Fetch settings", lambda: fetchsetup.configure(plan), saved)
+
+        def saved(cfg, err):
+            if err:
+                return failed(err)
+            if path != self.config_path:
+                return
+            if not self.dirty():
+                self.first_run = False
+                self.reload(ask=False)
+            self.run_bg("testing Dropbox Fetch with the watcher", lambda: fetchsetup.activate(cfg), finished)
+
+        def finished(_, err):
+            if err:
+                return failed(err)
+            if path != self.config_path:
+                return
+            self.refresh_setup()
+            self.set_status("Dropbox Fetch passed its local test.")
+            messagebox.showinfo("Dropbox Fetch", "This PC answered a test request. No experiment data was copied.\n\n"
+                                f"{self.data['fetch']['folder']}\n\nCheck for a current STATUS.txt on your other "
+                                "computer to confirm Dropbox sync.", parent=self.root)
+
+        self.run_bg("finding Dropbox and raw file folders", lambda: fetchsetup.discover(path), proposed)
+
     def _after_update_restart(self):
         """After an update that stopped the watcher: start it again (via the startup task if there is one)."""
         from ionomos import health, updates
@@ -2424,6 +2479,9 @@ class App:
         log.info("restarting the watcher after an update")
         if service.task_status() == "installed":
             service.run_task()
+        elif IS_WIN and getattr(sys, "frozen", False) and service.elevated():
+            self.set_status("Start the watcher without administrator rights or finish Dropbox Fetch setup.", ok=False)
+            return
         else:
             self.start_watcher()
         self.set_status("updated — the watcher was started again")

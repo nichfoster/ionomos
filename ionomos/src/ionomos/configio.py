@@ -404,12 +404,14 @@ def dump_config(d: dict) -> str:
       "ionomos-requests, copies come back in ionomos-copies (spaces are fine here)")
     a(f"  sources: {_y(list(fe.get('sources') or []))}   # the folders a request may copy or list from; [] = "
       "paths.users_root. Only read, never changed")
+    if "raw_only" in fe:
+        a(f"  raw_only: {_y(fe['raw_only'])}   # limit copies to .raw files (list and find still show all names)")
     a(f"  max_gb: {_y(fe.get('max_gb', 200))}   # one request copies at most this many GB")
     a(f"  min_free_gb: {_y(fe.get('min_free_gb', 20))}   # nothing is copied that would leave the synced folder's "
       "drive with less free than this")
     a(f"  poll_seconds: {_y(fe.get('poll_seconds', 30))}   # how often the folder is looked at")
     for k, v in fe.items():  # a typo is written back as it was, so the loader can name it
-        if k not in ("enabled", "folder", "sources", "max_gb", "min_free_gb", "poll_seconds"):
+        if k not in ("enabled", "folder", "sources", "raw_only", "max_gb", "min_free_gb", "poll_seconds"):
             a(f"  {_y(str(k))}: {_y(v)}")
     a("")
 
