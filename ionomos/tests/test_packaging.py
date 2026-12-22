@@ -103,3 +103,22 @@ def test_the_python_classifiers_are_the_versions_ci_tests():
     assert claimed == tested, f"classifiers {sorted(claimed)} vs tests.yml {sorted(tested)}"
     floor = _pyproject()["project"]["requires-python"].removeprefix(">=")
     assert floor == min(tested, key=lambda v: tuple(map(int, v.split("."))))
+
+
+def test_the_installer_build_looks_for_the_testbed_s_own_folders():
+    """build-exe.yml drops testbed samples and opens their reports by path, and runs only for a release: a sample
+    renamed in testbed.py must be renamed there too (0.23.0's first build failed on the old names)."""
+    import re
+
+    from ionomos import testbed
+
+    text = (PKG.parent / ".github" / "workflows" / "build-exe.yml").read_text(encoding="utf-8")
+    dropped = re.findall(r"testbed drop (\w+)", text)
+    assert dropped and set(dropped) <= set(testbed.SAMPLES)
+    folders = {testbed.SAMPLES[name]["folder"] for name in dropped}
+    paths = re.findall(r"Fragpipe_General\\([\w-]+)(?:\\([\w-]+))?", text)
+    assert len(paths) >= 3
+    for user, folder in paths:
+        assert user in testbed.USERS, user
+        assert any(user in f for f in folders), f"no sample dropped there is {user}'s"
+        assert not folder or folder in folders, folder
