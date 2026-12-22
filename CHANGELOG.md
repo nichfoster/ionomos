@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-22
+
+### Added
+
+- On Windows, **Run as administrator** starts [Dropbox Fetch setup](docs/FETCH.md). Confirm the
+  folders once. Ionomos creates the folders, checks disk space, backs up the settings, sets up the
+  limited logon task and tests a live request. New automatic setups copy only `.raw` files.
+  Run again to repair missing folders or retry a failed check. Active searches stay running.
+
 ## [0.23.0] - 2026-12-21
 
 ### Added

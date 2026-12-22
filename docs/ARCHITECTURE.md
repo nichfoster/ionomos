@@ -219,7 +219,7 @@ C:\Fragpipe_General\<user>\<experiment>\    ← where jobs land
   _atlas\                            ← published by the atlas, read only by Ionomos (the report's atlas context)
     atlas_sites_lookup.tsv, atlas_sites_lookup.json
 
-<fetch.folder>\                      ← a person's synced folder (Dropbox, OneDrive; only with fetch: on; FETCH.md, D136)
+<fetch.folder>\                      ← Ionomos-Fetch with automatic setup (D138), or a person's synced folder (Dropbox, OneDrive; only with fetch: on; FETCH.md, D136)
   ionomos-requests\                  ← requests dropped here from anywhere (*.txt, *.yaml)
     HOW-TO.txt                       ← how to write a request (written once, never over an edited one)
     STATUS.txt                       ← when the PC last looked, what it may read, what it is doing (every 10 minutes)

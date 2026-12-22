@@ -5564,3 +5564,10 @@ local lookup and exports are unchanged.
 For a browser check, set `CYSARC_PACK` to an unpacked CysARC site and run
 `pytest tests/test_cysarc_browser.py` from `ionomos/` with Playwright available.
 `CHROMIUM_PATH` can select an existing executable. The test intercepts all web requests.
+
+### D138 — Set up Dropbox Fetch from the Windows app
+
+**2026-12-22.** An elevated Windows app starts discovery. Dropbox folder membership cannot be checked
+from its local metadata. Before enabling remote reads the PC shows the folders and asks once. The
+watcher runs under the limited logon task. A fresh ping exercises the live request path without listing
+experiments. Seeing the result on another computer remains the check for actual sync. See [FETCH.md](FETCH.md).

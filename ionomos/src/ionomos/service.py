@@ -24,6 +24,14 @@ TASK_NAME = names.TASK
 # ------------------------------------------------------------- app data ----
 
 
+def elevated() -> bool:
+    if os.name != "nt":
+        return False
+    import ctypes
+
+    return bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
 def _appdata_base() -> Path:
     if os.name == "nt":
         return Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")

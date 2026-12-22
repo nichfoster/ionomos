@@ -1300,3 +1300,8 @@ in that lab's private repository.
 - [x] Docs: should `test_docs_sync.py`'s config check also require every key `analysis.Settings` accepts to be
       written by `dump_config` (#159)? → 2026-10-15 (D102): every such key survives a Save now, and
       `tests/test_config_roundtrip.py` walks `Settings`' fields, so a new one is covered there.
+
+### Windows Fetch setup (D138)
+
+- [ ] Verify setup and recovery with two real Dropbox clients on the instrument PC, including the
+      limited logon task after a reboot and the checksum of one finished raw file on the second client.

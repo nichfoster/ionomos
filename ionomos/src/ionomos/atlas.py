@@ -1511,22 +1511,28 @@ def dropbox_suggestion(env: dict | None = None, roots: list[str] | None = None) 
     it; "" when there is none. A suggestion the person confirms, never a default (the path has spaces). Lists a
     few folders: call it off the Tk thread."""
     for root in (dropbox_roots(env) if roots is None else roots):
-        queue = [(Path(root), 0)]
-        while queue:
-            cur, depth = queue.pop(0)
-            cand = cur / DATA_FOLDER
-            if cand.is_dir():
-                return str(cand / RUNS_FOLDER)
-            if depth >= 2:
-                continue
-            try:
-                with os.scandir(cur) as it:
-                    kids = sorted((e for e in it if e.is_dir(follow_symlinks=False) and not _reparse(e)
-                                   and e.name != ".dropbox.cache"), key=lambda e: e.name.lower())
-            except OSError:
-                continue
-            queue += [(Path(e.path), depth + 1) for e in kids]
+        for candidate in dropbox_candidates(Path(root)):
+            return str(candidate)
     return ""
+
+
+def dropbox_candidates(root: Path):
+    """All matching team folders under one Dropbox account, in suggestion order."""
+    queue = [(Path(root), 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        cand = cur / DATA_FOLDER
+        if cand.is_dir():
+            yield cand / RUNS_FOLDER
+        if depth >= 2:
+            continue
+        try:
+            with os.scandir(cur) as it:
+                kids = sorted((e for e in it if e.is_dir(follow_symlinks=False) and not _reparse(e)
+                               and e.name != ".dropbox.cache"), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        queue += [(Path(e.path), depth + 1) for e in kids]
 
 
 # ------------------------------------------------------------------------------------------ command line --
